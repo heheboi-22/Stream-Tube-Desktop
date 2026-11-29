@@ -1,17 +1,6 @@
 name: Linux Build (Fork)
 
 on:
-  push:
-    branches: [main, "fork/**"]
-    paths:
-      - "src/**"
-      - "assets/**"
-      - "third_party/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "build.rs"
-      - "packaging/linux/**"
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -20,7 +9,7 @@ permissions:
 
 concurrency:
   group: linux-fork-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   linux-fork:

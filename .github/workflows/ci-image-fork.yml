@@ -1,14 +1,6 @@
 name: CI Builder Image (Fork)
 
 on:
-  push:
-    branches: [main, "fork/**"]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "vendor/**"
-      - ".github/docker/Dockerfile.builder-fork"
-      - ".github/workflows/ci-image-fork.yml"
   workflow_dispatch:
 
 permissions:
@@ -17,7 +9,7 @@ permissions:
 
 concurrency:
   group: ci-image-fork-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build-image-fork:
