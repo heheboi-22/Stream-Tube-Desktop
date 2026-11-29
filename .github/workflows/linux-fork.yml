@@ -14,6 +14,9 @@ concurrency:
 jobs:
   linux-fork:
     runs-on: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/${{ github.repository_owner }}/streamtube-builder-fork:latest
       credentials:
