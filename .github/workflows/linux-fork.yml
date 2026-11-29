@@ -14,6 +14,9 @@ concurrency:
 jobs:
   linux-fork:
     runs-on: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/${{ github.repository_owner }}/streamtube-builder-fork:latest
       credentials:
@@ -32,8 +35,12 @@ jobs:
           if [ -d third_party ]; then
             cp -a third_party "$BUILD_DIR/third_party"
           fi
-          cp -a Cargo.toml Cargo.lock build.rs "$BUILD_DIR/"
-          rsync -a --checksum --delete vendor/ "$BUILD_DIR/vendor/"
+          for f in Cargo.toml Cargo.lock build.rs; do
+            cmp -s "$f" "$BUILD_DIR/$f" || cp "$f" "$BUILD_DIR/$f"
+          done
+          if ! diff -rq vendor "$BUILD_DIR/vendor" >/dev/null 2>&1; then
+            rsync -r --checksum --delete vendor/ "$BUILD_DIR/vendor/"
+          fi
 
           cd "$BUILD_DIR"
           cargo build --release --locked

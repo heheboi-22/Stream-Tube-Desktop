@@ -10,7 +10,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH=/opt/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential pkg-config cmake clang curl ca-certificates git rsync wget \
+      build-essential pkg-config cmake clang lld curl ca-certificates git rsync wget \
       libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
       libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libvulkan-dev libssl-dev libzstd-dev \
       nasm ninja-build python3-pip python3-jinja2 file \
@@ -78,6 +78,12 @@ RUN set -eux; \
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
       | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path; \
     cargo install --locked cargo-chef; \
+    mkdir -p /opt/cargo; \
+    printf '%s\n' \
+      '[target.x86_64-unknown-linux-gnu]' \
+      'linker = "clang"' \
+      'rustflags = ["-C", "link-arg=-fuse-ld=lld"]' \
+      > /opt/cargo/config.toml; \
     rm -rf /opt/cargo/registry/src /opt/cargo/git/checkouts
 
 # Stage 2: Generate cargo-chef dependency recipe
@@ -95,4 +101,4 @@ COPY --from=planner /opt/streamtube-build/recipe.json recipe.json
 COPY vendor ./vendor
 RUN set -eux; \
     cargo chef cook --release --locked --recipe-path recipe.json; \
-    rm -rf recipe.json src /opt/cargo-target/release/incremental /opt/cargo-target/release/streamtube*
+    rm -rf recipe.json src /opt/cargo-target/release/incremental /opt/cargo-target/release/streamtube* /opt/cargo/registry/cache /opt/cargo/git/db
