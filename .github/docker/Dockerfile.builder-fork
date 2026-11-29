@@ -1,0 +1,98 @@
+# syntax=docker/dockerfile:1.7
+
+FROM ubuntu:22.04 AS base
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    CARGO_TARGET_DIR=/opt/cargo-target \
+    PKG_CONFIG_PATH=/usr/local/lib/pkgconfig \
+    PATH=/opt/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential pkg-config cmake clang curl ca-certificates git rsync wget \
+      libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+      libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libvulkan-dev libssl-dev libzstd-dev \
+      nasm ninja-build python3-pip python3-jinja2 file \
+      libass-dev libpulse-dev libasound2-dev libva-dev libvdpau-dev \
+      desktop-file-utils appstream \
+    && rm -rf /var/lib/apt/lists/*
+
+# Prebuild bundled media stack (dav1d + FFmpeg 9.1 + libplacebo + libmpv 0.42)
+# and linuxdeploy for AppImage packaging so fork builds never recompile them.
+RUN set -eux; \
+    pip3 install --no-cache-dir meson; \
+    mkdir -p /tmp/media-build; \
+    cd /tmp/media-build; \
+    curl -sSLO https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz; \
+    curl -sSLo libplacebo-7.387.0.tar.gz https://github.com/haasn/libplacebo/archive/refs/tags/v7.387.0.tar.gz; \
+    curl -sSLo mpv-0.42.0.tar.gz https://github.com/mpv-player/mpv/archive/refs/tags/v0.42.0.tar.gz; \
+    printf '%s\n' \
+      '1a4d394ae63d190a526cd052eb4415c5156b5c5e2df37efab41a7de0b8fde2433  ffmpeg-9.1.tar.xz' \
+      'f9e62d3774a9c4cfd198ec3abaa88294aaade2e31c04d5ab02bcf4abc98b1df5  libplacebo-7.387.0.tar.gz' \
+      'bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd  mpv-0.42.0.tar.gz' \
+      > SHA256SUMS; \
+    sha256sum -c SHA256SUMS; \
+    git clone -q --depth 1 --branch n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers.git; \
+    make -C nv-codec-headers install PREFIX=/usr/local; \
+    git clone -q --depth 1 --branch 1.5.1 https://code.videolan.org/videolan/dav1d.git; \
+    meson setup dav1d/build dav1d --buildtype release -Dprefix=/usr/local -Dlibdir=lib \
+      -Denable_tools=false -Denable_tests=false -Denable_examples=false; \
+    ninja -C dav1d/build; \
+    ninja -C dav1d/build install; \
+    ldconfig; \
+    tar -xJf ffmpeg-9.1.tar.xz; \
+    cd ffmpeg-9.1; \
+    ./configure --prefix=/usr/local --libdir=/usr/local/lib \
+      --enable-shared --disable-static --disable-programs --disable-doc \
+      --enable-gpl --enable-version3 --enable-openssl --enable-libdav1d; \
+    make -j"$(nproc)"; \
+    make install; \
+    ldconfig; \
+    cd /tmp/media-build; \
+    tar -xzf libplacebo-7.387.0.tar.gz; \
+    cd libplacebo-7.387.0; \
+    meson setup build --buildtype release -Dprefix=/usr/local -Dlibdir=lib \
+      -Dvulkan=disabled -Dopengl=disabled -Ddemos=false -Dtests=false; \
+    ninja -C build; \
+    ninja -C build install; \
+    ldconfig; \
+    cd /tmp/media-build; \
+    tar -xzf mpv-0.42.0.tar.gz; \
+    cd mpv-0.42.0; \
+    meson setup build --buildtype release -Dprefix=/usr/local -Dlibdir=lib \
+      -Dlibmpv=true -Dcplayer=false -Dvulkan=disabled \
+      -Dlua=disabled -Djavascript=disabled \
+      -Dmanpage-build=disabled -Dhtml-build=disabled \
+      -Dlibarchive=disabled -Duchardet=disabled; \
+    ninja -C build; \
+    ninja -C build install; \
+    ldconfig; \
+    curl -sSLo /usr/local/bin/linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage; \
+    chmod +x /usr/local/bin/linuxdeploy; \
+    cd /; \
+    rm -rf /tmp/media-build
+
+# Install Rust stable toolchain and cargo-chef into /opt so HOME overrides in CI containers never break PATH
+RUN set -eux; \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path; \
+    cargo install --locked cargo-chef; \
+    rm -rf /opt/cargo/registry/src /opt/cargo/git/checkouts
+
+# Stage 2: Generate cargo-chef dependency recipe
+FROM base AS planner
+WORKDIR /opt/streamtube-build
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY vendor ./vendor
+COPY src ./src
+RUN cargo chef prepare --recipe-path recipe.json
+
+# Stage 3: Cook dependencies into /opt/cargo-target using cargo-chef
+FROM base AS builder
+WORKDIR /opt/streamtube-build
+COPY --from=planner /opt/streamtube-build/recipe.json recipe.json
+COPY vendor ./vendor
+RUN set -eux; \
+    cargo chef cook --release --locked --recipe-path recipe.json; \
+    rm -rf recipe.json src /opt/cargo-target/release/incremental /opt/cargo-target/release/streamtube*

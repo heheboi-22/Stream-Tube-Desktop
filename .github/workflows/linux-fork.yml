@@ -1,0 +1,104 @@
+name: Linux Build (Fork)
+
+on:
+  push:
+    branches: [main, "fork/**"]
+    paths:
+      - "src/**"
+      - "assets/**"
+      - "third_party/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "packaging/linux/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: linux-fork-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-fork:
+    runs-on: ubuntu-22.04
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/streamtube-builder-fork:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build fork binary using pre-cooked cargo-chef deps
+        run: |
+          set -euo pipefail
+          BUILD_DIR=/opt/streamtube-build
+          rm -rf "$BUILD_DIR/src" "$BUILD_DIR/assets" "$BUILD_DIR/third_party"
+          cp -a src "$BUILD_DIR/src"
+          cp -a assets "$BUILD_DIR/assets"
+          if [ -d third_party ]; then
+            cp -a third_party "$BUILD_DIR/third_party"
+          fi
+          cp -a Cargo.toml Cargo.lock build.rs "$BUILD_DIR/"
+          rsync -a --checksum --delete vendor/ "$BUILD_DIR/vendor/"
+
+          cd "$BUILD_DIR"
+          cargo build --release --locked
+
+      - name: Package tar.gz (fork)
+        id: pkg
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          name="StreamTube-fork-${version}-linux-x86_64"
+          mkdir -p "dist/$name"
+          cp /opt/cargo-target/release/streamtube "dist/$name/"
+          strip "dist/$name/streamtube"
+          cp packaging/linux/streamtube-fork.desktop packaging/linux/install.sh "dist/$name/"
+          chmod +x "dist/$name/install.sh"
+          cp assets/logo.png "dist/$name/streamtube-fork.png"
+          cp LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Build AppImage (fork)
+        id: appimage
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          out="dist/StreamTube-fork-${version}-x86_64.AppImage"
+
+          app=AppDir-fork
+          rm -rf "$app"
+          install -Dm755 /opt/cargo-target/release/streamtube "$app/usr/bin/streamtube"
+          strip "$app/usr/bin/streamtube"
+          cid=io.github.avaneesh_inamdar.StreamTube.Fork
+          install -Dm644 packaging/linux/streamtube-fork.desktop "$app/usr/share/applications/$cid.desktop"
+          install -Dm644 assets/logo.png "$app/usr/share/icons/hicolor/256x256/apps/streamtube-fork.png"
+          install -Dm644 assets/logo.svg "$app/usr/share/icons/hicolor/scalable/apps/streamtube-fork.svg"
+          install -Dm644 LICENSE "$app/usr/share/doc/streamtube-fork/LICENSE"
+          desktop-file-validate "$app/usr/share/applications/$cid.desktop" || true
+
+          mpv=/usr/local/lib/libmpv.so.2
+          export APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 LDAI_OUTPUT="$out"
+          linuxdeploy --appdir "$app" --library "$mpv" --output appimage
+
+          ls "$app/usr/lib" | grep -E '^libmpv\.so'
+          if LD_LIBRARY_PATH="$app/usr/lib" ldd "$app/usr/lib/$(basename "$mpv")" | grep "not found"; then
+            echo "libmpv is missing libraries"; exit 1
+          fi
+          chmod +x "$out"
+          ls -lh "$out"
+          echo "file=$out" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-fork-x86_64
+          path: |
+            ${{ steps.pkg.outputs.file }}
+            ${{ steps.appimage.outputs.file }}
+          if-no-files-found: error
