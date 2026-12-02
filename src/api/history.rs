@@ -103,7 +103,7 @@ impl Account {
     /// The client a stats ping claims to come from, matching `player_response`.
     pub(super) fn ping_client(&self) -> (&'static str, &'static str, &'static str) {
         match &self.0 {
-            Session::Web(_) => ("WEB", web::WEB_VERSION, "DESKTOP"),
+            Session::Web(_) => ("WEB", super::web::reporting::web_client_version(), "DESKTOP"),
             Session::Tv(_) => ("TVHTML5", super::streams::TV5_VERSION, "TV"),
         }
     }

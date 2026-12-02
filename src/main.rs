@@ -33,9 +33,9 @@ pub const APP_ID: &str = "streamtube-fork";
 /// What the window title, dock entry and about box call this build.
 pub const APP_NAME: &str = "Stream Tube Fork";
 
-/// Window placement from the last session (size, position, maximized), or a
+/// Window placement from the last session (bounds, display, maximized), or a
 /// centered default sized to the screen.
-fn saved_window_bounds(cx: &App) -> WindowBounds {
+fn saved_window_placement(cx: &App) -> (WindowBounds, Option<DisplayId>) {
     if let Some(v) =
         store::kv_get("window").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
     {
@@ -43,10 +43,15 @@ fn saved_window_bounds(cx: &App) -> WindowBounds {
         let (w, h) = (f("w"), f("h"));
         if w >= 640.0 && h >= 400.0 {
             let b = Bounds::new(point(px(f("x")), px(f("y"))), size(px(w), px(h)));
-            // ignore positions that are no longer on any display
-            let visible = cx.displays().iter().any(|d| d.bounds().intersects(&b));
-            if visible {
-                return if v
+            let saved_display = v.get("display").and_then(|d| d.as_str());
+            let display = cx.displays().into_iter()
+                .filter(|d| d.bounds().intersects(&b))
+                .max_by_key(|d| {
+                    let matches_saved = saved_display.is_some_and(|saved| d.uuid().is_ok_and(|id| id.to_string() == saved));
+                    (d.bounds().contains(&b.center()), matches_saved)
+                });
+            if let Some(display) = display {
+                let bounds = if v
                     .get("maximized")
                     .and_then(|m| m.as_bool())
                     .unwrap_or(false)
@@ -55,6 +60,7 @@ fn saved_window_bounds(cx: &App) -> WindowBounds {
                 } else {
                     WindowBounds::Windowed(b)
                 };
+                return (bounds, Some(display.id()));
             }
         }
     }
@@ -66,19 +72,24 @@ fn saved_window_bounds(cx: &App) -> WindowBounds {
         (display.width * 0.82).min(px(1600.)),
         (display.height * 0.85).min(px(1000.)),
     );
-    WindowBounds::Windowed(Bounds::centered(None, sz, cx))
+    (WindowBounds::Windowed(Bounds::centered(None, sz, cx)), None)
 }
 
-pub fn save_window_bounds(window: &Window) {
+pub fn save_window_bounds(window: &Window, cx: &App) {
     let (b, maximized) = match window.window_bounds() {
         WindowBounds::Windowed(b) => (b, false),
         WindowBounds::Maximized(b) => (b, true),
         WindowBounds::Fullscreen(b) => (b, false),
     };
+    if b.size.width <= px(0.) || b.size.height <= px(0.) {
+        return;
+    }
+    let display = window.display(cx).and_then(|d| d.uuid().ok()).map(|id| id.to_string());
     let v = serde_json::json!({
         "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
         "w": f32::from(b.size.width), "h": f32::from(b.size.height),
         "maximized": maximized,
+        "display": display,
     });
     store::kv_set("window", &v.to_string());
 }
@@ -137,11 +148,13 @@ fn main() {
             ui::apply_theme(None, cx);
             player::controller::init(cx);
             perf::mark("player init");
+            let (window_bounds, display_id) = saved_window_placement(cx);
             let opts = WindowOptions {
                 // Without this the Wayland/X11 window has no identity, so docks and
                 // taskbars can't match it to streamtube-fork.desktop (StartupWMClass).
                 app_id: Some(APP_ID.into()),
-                window_bounds: Some(saved_window_bounds(cx)),
+                window_bounds: Some(window_bounds),
+                display_id,
                 titlebar: Some(TitlebarOptions {
                     title: Some(APP_NAME.into()),
                     appears_transparent: true,

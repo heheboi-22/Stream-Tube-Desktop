@@ -107,7 +107,15 @@ impl WatchPage {
         let sub = cx.subscribe(&pl, |this: &mut Self, _, ev: &PlayerEvent, cx| {
             match ev {
                 PlayerEvent::Ended => this.on_ended(cx),
-                PlayerEvent::Ambient | PlayerEvent::QueueChanged => cx.notify(),
+                PlayerEvent::QueueChanged => cx.notify(),
+                // Re-rendering the page lays out every comment, queue row and related
+                // video again, so only do it when the glow is actually shown (#307, #332)
+                PlayerEvent::Ambient => {
+                    let s = store::settings_snapshot();
+                    if s.ambient_mode && !s.theater_mode && !cx.global::<UiState>().fullscreen && !crate::ui::music::on(cx) {
+                        cx.notify();
+                    }
+                }
                 _ => {}
             }
         });
@@ -537,7 +545,7 @@ impl WatchPage {
         let next = playing.autoplay_next.clone().filter(|_| s.autoplay_next);
         let looping = playing.loop_video;
         if next.is_none() && !looping && s.exit_fullscreen_at_end && cx.global::<UiState>().fullscreen {
-            if let Some(w) = cx.active_window() {
+            if let Some(w) = crate::ui::pip::main_window(cx) {
                 let _ = w.update(cx, |_, window, cx| crate::ui::app::exit_fullscreen(window, cx));
             }
         }
@@ -555,7 +563,9 @@ impl WatchPage {
                     let p = playback.read(cx);
                     let still_ended = player(cx) == playback && p.eof && p.video.as_ref().is_some_and(|video| video.id == finished);
                     if still_ended {
-                        if let Some(w) = cx.active_window() {
+                        // not `active_window`: that is None while the app is minimized, in the
+                        // tray or behind another window, and autoplay must still go on (#316)
+                        if let Some(w) = crate::ui::pip::main_window(cx) {
                             let _ = w.update(cx, |_, window, cx| navigate(Route::Watch { id, playlist: None, start: None }, window, cx));
                         }
                     }

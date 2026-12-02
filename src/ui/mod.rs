@@ -85,6 +85,14 @@ pub fn pal(cx: &App) -> Pal {
     *cx.global::<Pal>()
 }
 
+pub fn rem_size_for_scale(scale: f32) -> Pixels {
+    px(16.0 * scale.clamp(0.75, 1.5))
+}
+
+pub fn ui_rem_size() -> Pixels {
+    rem_size_for_scale(crate::store::settings_snapshot().ui_scale)
+}
+
 pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     let s = crate::store::settings_snapshot();
     let dark = match s.theme.as_str() {
@@ -94,17 +102,20 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     };
     let p = Pal::new(dark, s.accent);
     cx.set_global(p);
+    let rem = rem_size_for_scale(s.ui_scale);
     gpui_kit::component::Theme::change(
         if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light },
         window,
         cx,
     );
-    // text cursor, focus rings and selections follow the accent color
-    let t = gpui_kit::component::Theme::global_mut(cx);
-    t.caret = p.accent;
-    t.ring = p.accent;
-    t.selection = p.accent.opacity(0.35);
-    cx.refresh_windows();
+    // text cursor, focus rings and selections follow the accent color; font_size follows
+    // ui_scale so gpui-component's Root::render keeps rem_size steady on cached frames (#337)
+    gpui_kit::component::Theme::update(cx, |t| {
+        t.caret = p.accent;
+        t.ring = p.accent;
+        t.selection = p.accent.opacity(0.35);
+        t.font_size = rem;
+    });
 }
 
 // ───────────────────────── icons ─────────────────────────
@@ -443,4 +454,19 @@ pub fn wordmark(cx: &App) -> Div {
         .font_weight(FontWeight::BOLD)
         .child(div().text_color(p.text).child("Stream"))
         .child(div().text_color(p.accent).child("Tube"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rem_size_for_scale;
+    use gpui_kit::px;
+
+    #[test]
+    fn rem_size_clamps_and_scales_base_16() {
+        assert_eq!(rem_size_for_scale(0.5), px(12.0));
+        assert_eq!(rem_size_for_scale(0.9), px(14.4));
+        assert_eq!(rem_size_for_scale(1.0), px(16.0));
+        assert_eq!(rem_size_for_scale(1.25), px(20.0));
+        assert_eq!(rem_size_for_scale(2.0), px(24.0));
+    }
 }

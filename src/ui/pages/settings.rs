@@ -1239,7 +1239,7 @@ impl SettingsPage {
                                                 Err(e) => toast(cx, tf!("Import failed: {0}", e)),
                                             }
                                             cx.set_global(crate::ui::cards::Watched(store::progress_map()));
-                                            cx.refresh_windows();
+                                            apply_theme(None, cx);
                                         });
                                     }
                                 }

@@ -47,6 +47,49 @@ pub(in crate::api) fn sts() -> Option<u64> {
     Some(v)
 }
 
+/// The current WEB client version, for the account's API calls and stats
+/// pings. The pinned one goes stale, and the stats pipeline is the least
+/// forgiving place to claim a client that stopped existing months ago:
+/// youtube.js, the implementation known to still record watch history,
+/// is never more than a few months behind. Scraped from any video's embed
+/// page, kept for an hour; the pin is the fallback.
+pub(in crate::api) fn web_client_version() -> &'static str {
+    static V: Mutex<Option<(&'static str, Instant)>> = Mutex::new(None);
+    if let Some((v, at)) = *V.lock() {
+        if at.elapsed() < Duration::from_secs(3600) {
+            return v;
+        }
+    }
+    let found = (|| -> Option<&'static str> {
+        let html = String::from_utf8(
+            http::get_bytes("https://www.youtube.com/embed/aqz-KE-bpKQ", &[]).ok()?,
+        )
+        .ok()?;
+        client_version_in(&html).map(|v| Box::leak(v.to_owned().into_boxed_str()) as &'static str)
+    })();
+    let v = found.unwrap_or(super::WEB_VERSION);
+    *V.lock() = Some((v, Instant::now()));
+    v
+}
+
+/// `ytcfg` on any YouTube page names the WEB client version it was served by.
+fn client_version_in(html: &str) -> Option<&str> {
+    const K: &str = "\"INNERTUBE_CLIENT_VERSION\":\"";
+    let rest = html.split(K).nth(1)?;
+    let v = rest.split('"').next()?;
+    (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')).then_some(v)
+}
+
+/// Tracking URLs come back on `s.youtube.com`. The same endpoints answer on
+/// `www`, and that is where youtube.js — the one implementation known to
+/// still record watch history — sends its pings. With redirects disabled
+/// (a ping carries the sign-in cookies, and following a redirect could
+/// take them somewhere new), an `s.` that redirects would be a silent
+/// dead end.
+fn stats_www_host(url: String) -> String {
+    url.replacen("https://s.youtube.com/", "https://www.youtube.com/", 1)
+}
+
 struct Watch {
     account: Account,
     recording_revision: u64,
@@ -85,6 +128,8 @@ impl Watch {
             url("videostatsPlaybackUrl").ok_or_else(|| anyhow!("no playback tracking"))?;
         let watchtime =
             url("videostatsWatchtimeUrl").ok_or_else(|| anyhow!("no watchtime tracking"))?;
+        let playback = stats_www_host(playback);
+        let watchtime = stats_www_host(watchtime);
         let len = r
             .pointer("/videoDetails/lengthSeconds")
             .and_then(Value::as_str)
@@ -514,7 +559,7 @@ fn is_youtube_https(url: &str) -> bool {
 
 #[cfg(test)]
 mod host_tests {
-    use super::is_youtube_https;
+    use super::{client_version_in, is_youtube_https, stats_www_host};
 
     #[::core::prelude::v1::test]
     fn only_youtube() {
@@ -526,9 +571,31 @@ mod host_tests {
         ));
         assert!(!is_youtube_https("http://s.youtube.com/api"));
         assert!(!is_youtube_https("https://youtube.com.evil.example/api"));
-        assert!(!is_youtube_https(
-            "https://www.youtube.com@evil.example/api"
-        ));
+        assert!(!is_youtube_https("https://www.youtube.com@evil.example/api"));
         assert!(!is_youtube_https("https://evilyoutube.com/api"));
+    }
+
+    #[test]
+    fn stats_pings_go_to_www() {
+        assert_eq!(
+            stats_www_host("https://s.youtube.com/api/stats/playback?docid=x&cl=1".into()),
+            "https://www.youtube.com/api/stats/playback?docid=x&cl=1"
+        );
+        // other hosts pass through untouched
+        assert_eq!(
+            stats_www_host("https://www.youtube.com/api/stats/watchtime?x=1".into()),
+            "https://www.youtube.com/api/stats/watchtime?x=1"
+        );
+    }
+
+    #[test]
+    fn reads_the_live_client_version() {
+        let html = r#"<script>ytcfg.set({"INNERTUBE_CLIENT_VERSION":"2.20261125.00.00","OTHER":"1"});</script>"#;
+        assert_eq!(client_version_in(html), Some("2.20261125.00.00"));
+        assert_eq!(client_version_in("no ytcfg here"), None);
+        assert_eq!(
+            client_version_in(r#"{"INNERTUBE_CLIENT_VERSION":"2.20261125.00.00-junk"}"#),
+            None
+        );
     }
 }

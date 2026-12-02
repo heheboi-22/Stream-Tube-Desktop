@@ -18,6 +18,14 @@ pub fn handle(cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<PipWindow>().and_then(|p| p.0.as_ref().map(|(handle, _)| *handle))
 }
 
+/// The main app window: any open window that isn't the picture-in-picture one.
+/// Works while the app is minimized, hidden to the tray or behind another app,
+/// when `cx.active_window()` is `None`.
+pub fn main_window(cx: &App) -> Option<AnyWindowHandle> {
+    let pip = handle(cx);
+    cx.windows().into_iter().find(|w| Some(*w) != pip)
+}
+
 pub(crate) fn owner(cx: &App) -> Option<Entity<Player>> {
     cx.try_global::<PipWindow>().and_then(|p| p.0.as_ref().map(|(_, player)| player.clone()))
 }

@@ -476,7 +476,7 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
      CREATE TABLE IF NOT EXISTS profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, color INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS profile_channels (profile_id INTEGER NOT NULL, channel_id TEXT NOT NULL, PRIMARY KEY(profile_id, channel_id));
      CREATE TABLE IF NOT EXISTS history (video_id TEXT PRIMARY KEY, json TEXT NOT NULL, watched_at INTEGER NOT NULL, progress REAL NOT NULL DEFAULT 0, duration REAL NOT NULL DEFAULT 0);
-     CREATE TABLE IF NOT EXISTS history_sync (video_id TEXT PRIMARY KEY, account TEXT, remote_progress REAL, local_updated_at INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0);
+     CREATE TABLE IF NOT EXISTS history_sync (video_id TEXT PRIMARY KEY, account TEXT, remote_progress REAL, local_updated_at INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, local_min REAL, local_max REAL, remote_observed_at INTEGER NOT NULL DEFAULT 0);
      CREATE TABLE IF NOT EXISTS playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER NOT NULL, protected INTEGER NOT NULL DEFAULT 0, yt_id TEXT);
      CREATE TABLE IF NOT EXISTS playlist_items (playlist_id INTEGER NOT NULL, video_id TEXT NOT NULL, json TEXT NOT NULL, added_at INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(playlist_id, video_id));
      CREATE TABLE IF NOT EXISTS search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL);
@@ -614,6 +614,7 @@ fn db() -> &'static Mutex<Connection> {
         // on every 5-second playback progress save.
         conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"))
         .expect("init db");
+        migrate_history_sync(&conn);
         // built-in playlists
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM playlists WHERE protected=1", [], |r| r.get(0))
@@ -816,28 +817,42 @@ pub fn history_add(v: &VideoItem) {
     }
 }
 
+fn migrate_history_sync(conn: &Connection) {
+    for col in [
+        "local_min REAL",
+        "local_max REAL",
+        "remote_observed_at INTEGER NOT NULL DEFAULT 0",
+    ] {
+        let _ = conn.execute(&format!("ALTER TABLE history_sync ADD COLUMN {col}"), []);
+    }
+}
+
+fn write_local_progress(conn: &mut Connection, video_id: &str, progress: f64, duration: f64, now_ms: i64) -> Result<()> {
+    let tx = conn.transaction()?;
+    let updated = tx.execute(
+        "UPDATE history SET progress=?2, duration=?3
+         WHERE video_id=?1 AND (progress<>?2 OR duration<>?3)",
+        params![video_id, progress, duration],
+    )?;
+    if updated > 0 {
+        tx.execute(
+            "INSERT INTO history_sync(video_id, local_updated_at, local_min, local_max) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(video_id) DO UPDATE SET
+                 local_updated_at=excluded.local_updated_at,
+                 local_min=MIN(COALESCE(history_sync.local_min, excluded.local_min), excluded.local_min),
+                 local_max=MAX(COALESCE(history_sync.local_max, excluded.local_max), excluded.local_max)",
+            params![video_id, now_ms, progress],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn history_progress(video_id: &str, progress: f64, duration: f64) {
     if !settings_snapshot().history_enabled || !progress.is_finite() || progress < 0.0 || !duration.is_finite() || duration < 0.0 {
         return;
     }
-    let result = (|| -> Result<()> {
-        let mut conn = db().lock();
-        let tx = conn.transaction()?;
-        let updated = tx.execute(
-            "UPDATE history SET progress=?2, duration=?3
-             WHERE video_id=?1 AND (progress<>?2 OR duration<>?3)",
-            params![video_id, progress, duration],
-        )?;
-        if updated > 0 {
-            tx.execute(
-                "INSERT INTO history_sync(video_id, local_updated_at) VALUES (?1, ?2)
-                 ON CONFLICT(video_id) DO UPDATE SET local_updated_at=excluded.local_updated_at",
-                params![video_id, chrono::Utc::now().timestamp_millis()],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    })();
+    let result = write_local_progress(&mut db().lock(), video_id, progress, duration, chrono::Utc::now().timestamp_millis());
     if let Err(error) = result {
         eprintln!("streamtube: could not save playback position: {error}");
     }
@@ -938,16 +953,22 @@ fn merge_remote_history(
     offset: usize,
 ) -> Result<()> {
     const LOCAL_GRACE_MS: i64 = 30_000;
+    const LOCAL_ECHO_WINDOW_MS: i64 = 15 * 60 * 1000;
+    const LOCAL_ECHO_MARGIN_SECS: f64 = 10.0;
     let tx = conn.transaction()?;
     {
         let mut local = tx.prepare("SELECT progress FROM history WHERE video_id=?1")?;
         let mut state = tx.prepare(
-            "SELECT account, remote_progress, local_updated_at, removed FROM history_sync WHERE video_id=?1",
+            "SELECT account, remote_progress, local_updated_at, removed, local_min, local_max, remote_observed_at
+             FROM history_sync WHERE video_id=?1",
         )?;
         let mut observe = tx.prepare(
-            "INSERT INTO history_sync(video_id, account, remote_progress, removed) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO history_sync(video_id, account, remote_progress, removed, local_min, local_max, remote_observed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(video_id) DO UPDATE SET account=excluded.account,
-                 remote_progress=excluded.remote_progress, removed=excluded.removed",
+                 remote_progress=excluded.remote_progress, removed=excluded.removed,
+                 local_min=excluded.local_min, local_max=excluded.local_max,
+                 remote_observed_at=excluded.remote_observed_at",
         )?;
         let mut save = tx.prepare(
             "INSERT INTO history(video_id, json, watched_at, progress, duration) VALUES (?1, ?2, ?3, COALESCE(?4, 0), ?5)
@@ -959,28 +980,79 @@ fn merge_remote_history(
             if Some(id) == protected_video {
                 continue;
             }
-            let (observed_account, previous_remote, local_at, removed): (Option<String>, Option<f64>, i64, bool) =
-                state.query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
-                    .optional()?.unwrap_or_default();
+            let (observed_account, previous_remote, local_at, removed, local_min, local_max, remote_observed_at): (
+                Option<String>,
+                Option<f64>,
+                i64,
+                bool,
+                Option<f64>,
+                Option<f64>,
+                i64,
+            ) = state
+                .query_row([id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+                })
+                .optional()?
+                .unwrap_or_default();
             if local_at > requested_at.saturating_sub(LOCAL_GRACE_MS) {
                 continue;
             }
             let local_progress: Option<f64> = local.query_row([id], |row| row.get(0)).optional()?;
-            let previous_remote = previous_remote.filter(|_| observed_account.as_deref() == Some(account));
+            let same_account = observed_account.as_deref() == Some(account);
+            let previous_remote = previous_remote.filter(|_| same_account);
+            let remote_observed_at = if same_account { remote_observed_at } else { 0 };
             let remote_changed = entry.progress.zip(previous_remote)
                 .is_some_and(|(remote, previous)| (remote.seconds - previous).abs() >= remote.precision);
             let still_removed = removed && !remote_changed;
+
+            // Watchtime pings from this device can show up in YouTube's history
+            // late, rounded, or shifted back by a few seconds. Don't mistake
+            // those echoes for playback on another device.
+            let settled_echo_window = remote_observed_at > local_at
+                && requested_at.saturating_sub(local_at) >= LOCAL_ECHO_WINDOW_MS;
+            let local_echo = entry.progress.zip(local_progress).is_some_and(|(remote, position)| {
+                if settled_echo_window {
+                    return false;
+                }
+                let Some((min, max)) = local_min.zip(local_max) else {
+                    return false;
+                };
+                let margin = remote.precision.max(LOCAL_ECHO_MARGIN_SECS);
+                let in_local_range = remote.seconds >= (min - margin).max(0.0)
+                    && remote.seconds <= max + remote.precision;
+                let catching_up = previous_remote.is_some_and(|prev| {
+                    prev < position && remote.seconds >= prev && remote.seconds <= position + remote.precision
+                });
+                in_local_range || catching_up
+            });
+
+            let accepted = (!still_removed).then_some(()).and_then(|()| {
+                entry.progress.filter(|remote| {
+                    // Without a prior server observation, its age is unknown. Keep
+                    // meaningful local progress until the server position changes.
+                    local_progress.is_none_or(|position| {
+                        (position == 0.0 && local_at == 0 && previous_remote.is_none())
+                            || (remote_changed
+                                && !local_echo
+                                && (remote.seconds - position).abs() >= remote.precision)
+                    })
+                })
+            });
+
+            let converged = entry.progress.zip(local_progress).is_some_and(|(remote, position)| {
+                (remote.seconds - position).abs() < remote.precision
+            });
+            let (next_min, next_max) = if accepted.is_some() || converged || settled_echo_window {
+                (None, None)
+            } else {
+                (local_min, local_max)
+            };
             let observation = entry.progress.map(|p| p.seconds).or(previous_remote);
-            observe.execute(params![id, account, observation, still_removed])?;
+            let next_observed_at = if entry.progress.is_some() { requested_at } else { remote_observed_at };
+            observe.execute(params![id, account, observation, still_removed, next_min, next_max, next_observed_at])?;
             if still_removed {
                 continue;
             }
-            let accepted = entry.progress.filter(|remote| {
-                // Without a prior server observation, its age is unknown. Keep
-                // meaningful local progress until the server position changes.
-                local_progress.is_none_or(|position| (position == 0.0 && local_at == 0 && previous_remote.is_none()) ||
-                    (remote_changed && (remote.seconds - position).abs() >= remote.precision))
-            });
             let json = serde_json::to_string(&entry.video)?;
             let duration = entry.video.duration_secs.unwrap_or(0) as f64;
             // History responses are ordered but don't give a per-video date.
@@ -1002,8 +1074,8 @@ pub(crate) fn try_history_remove(video_id: &str) -> Result<()> {
     let mut conn = db().lock();
     let tx = conn.transaction()?;
     tx.execute(
-        "INSERT INTO history_sync(video_id, local_updated_at, removed) VALUES (?1, ?2, 1)
-         ON CONFLICT(video_id) DO UPDATE SET removed=1, local_updated_at=excluded.local_updated_at",
+        "INSERT INTO history_sync(video_id, local_updated_at, removed, local_min, local_max) VALUES (?1, ?2, 1, NULL, NULL)
+         ON CONFLICT(video_id) DO UPDATE SET removed=1, local_updated_at=excluded.local_updated_at, local_min=NULL, local_max=NULL",
         params![video_id, chrono::Utc::now().timestamp_millis()],
     )?;
     tx.execute("DELETE FROM history WHERE video_id=?1", [video_id])?;
@@ -1016,9 +1088,9 @@ pub fn history_clear() {
         let mut conn = db().lock();
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO history_sync(video_id, local_updated_at, removed)
-             SELECT video_id, ?1, 1 FROM history WHERE true
-             ON CONFLICT(video_id) DO UPDATE SET removed=1, local_updated_at=excluded.local_updated_at",
+            "INSERT INTO history_sync(video_id, local_updated_at, removed, local_min, local_max)
+             SELECT video_id, ?1, 1, NULL, NULL FROM history WHERE true
+             ON CONFLICT(video_id) DO UPDATE SET removed=1, local_updated_at=excluded.local_updated_at, local_min=NULL, local_max=NULL",
             [chrono::Utc::now().timestamp_millis()],
         )?;
         tx.execute("DELETE FROM history", [])?;
@@ -1108,6 +1180,117 @@ mod history_merge_tests {
         conn.execute("UPDATE history_sync SET local_updated_at=?1 WHERE video_id=?2", params![NOW + 65_000, VIDEO_ID]).unwrap();
         merge_remote_history(&mut conn, "another-account", &[entry(Some(450.0))], None, NOW + 120_000, 0).unwrap();
         assert_eq!(progress(&conn), Some(0.0));
+    }
+
+    #[test]
+    fn lagging_remote_pings_after_pause_do_not_rewind_local_progress() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        merge_remote_history(&mut conn, "web", &[entry(Some(60.0))], None, NOW, 0).unwrap();
+
+        // User watches locally from 60s to 600s and pauses.
+        for t in [65.0, 200.0, 420.0, 600.0] {
+            write_local_progress(&mut conn, VIDEO_ID, t, 600.0, NOW + 10_000).unwrap();
+        }
+
+        // After the 30s grace period, YouTube first reflects an older ping (420s),
+        // then catches up to 595s (shifted back a few seconds). Neither should rewind.
+        merge_remote_history(&mut conn, "web", &[entry(Some(420.0))], None, NOW + 70_000, 0).unwrap();
+        assert_eq!(progress(&conn), Some(600.0));
+
+        merge_remote_history(&mut conn, "web", &[entry(Some(595.0))], None, NOW + 130_000, 0).unwrap();
+        assert_eq!(progress(&conn), Some(600.0));
+    }
+
+    #[test]
+    fn new_video_across_multiple_pauses_ignores_delayed_remote_echoes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        conn.execute("INSERT INTO history VALUES (?1, '{}', 123, 0, 600)", [VIDEO_ID]).unwrap();
+
+        write_local_progress(&mut conn, VIDEO_ID, 10.0, 600.0, NOW).unwrap();
+        write_local_progress(&mut conn, VIDEO_ID, 120.0, 600.0, NOW + 5_000).unwrap();
+        merge_remote_history(&mut conn, "web", &[entry(Some(90.0))], None, NOW + 60_000, 0).unwrap();
+        assert_eq!(progress(&conn), Some(120.0));
+
+        write_local_progress(&mut conn, VIDEO_ID, 300.0, 600.0, NOW + 70_000).unwrap();
+        merge_remote_history(&mut conn, "web", &[entry(Some(240.0))], None, NOW + 130_000, 0).unwrap();
+        assert_eq!(progress(&conn), Some(300.0));
+    }
+
+    #[test]
+    fn local_rewind_does_not_jump_forward_to_earlier_ping_but_accepts_remote_advance() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        merge_remote_history(&mut conn, "web", &[entry(Some(60.0))], None, NOW, 0).unwrap();
+
+        write_local_progress(&mut conn, VIDEO_ID, 630.0, 1200.0, NOW + 10_000).unwrap();
+        write_local_progress(&mut conn, VIDEO_ID, 600.0, 1200.0, NOW + 12_000).unwrap();
+
+        // Echo of the earlier 630s ping must not push the paused player forward.
+        merge_remote_history(&mut conn, "web", &[entry(Some(630.0))], None, NOW + 70_000, 0).unwrap();
+        assert_eq!(progress(&conn), Some(600.0));
+
+        // Watching further on another device (900s) is accepted immediately.
+        merge_remote_history(&mut conn, "web", &[entry(Some(900.0))], None, NOW + 130_000, 0).unwrap();
+        assert_eq!(progress(&conn), Some(900.0));
+    }
+
+    #[test]
+    fn seeking_backwards_locally_ignores_local_echo_but_accepts_remote_progress_beyond_it() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        merge_remote_history(&mut conn, "web", &[entry(Some(500.0))], None, NOW, 0).unwrap();
+
+        write_local_progress(&mut conn, VIDEO_ID, 100.0, 600.0, NOW + 5_000).unwrap();
+        write_local_progress(&mut conn, VIDEO_ID, 150.0, 600.0, NOW + 10_000).unwrap();
+
+        // Delayed echo of our local watch between 100s and 150s must not rewind.
+        merge_remote_history(&mut conn, "web", &[entry(Some(130.0))], None, NOW + 70_000, 0).unwrap();
+        assert_eq!(progress(&conn), Some(150.0));
+
+        // Watching ahead on another device to 400s is accepted.
+        merge_remote_history(&mut conn, "web", &[entry(Some(400.0))], None, NOW + 130_000, 0).unwrap();
+        assert_eq!(progress(&conn), Some(400.0));
+    }
+
+    #[test]
+    fn long_pause_without_sync_keeps_local_progress_and_later_remote_restart_is_accepted() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        merge_remote_history(&mut conn, "web", &[entry(Some(60.0))], None, NOW, 0).unwrap();
+
+        write_local_progress(&mut conn, VIDEO_ID, 65.0, 600.0, NOW + 5_000).unwrap();
+        write_local_progress(&mut conn, VIDEO_ID, 600.0, 600.0, NOW + 10_000).unwrap();
+
+        // Two hours pass with no sync (e.g., app closed): the first sync seeing a stale
+        // 420s echo still must not overwrite local progress.
+        let two_hours = 2 * 60 * 60 * 1000;
+        merge_remote_history(&mut conn, "web", &[entry(Some(420.0))], None, NOW + two_hours, 0).unwrap();
+        assert_eq!(progress(&conn), Some(600.0));
+
+        // Once the server state has been observed and the echo window has elapsed,
+        // a genuine restart on another device (80s) is accepted.
+        merge_remote_history(&mut conn, "web", &[entry(Some(80.0))], None, NOW + two_hours + 60_000, 0).unwrap();
+        assert_eq!(progress(&conn), Some(80.0));
+    }
+
+    #[test]
+    fn migrates_existing_history_sync_table_without_losing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (video_id TEXT PRIMARY KEY, json TEXT NOT NULL, watched_at INTEGER NOT NULL, progress REAL NOT NULL DEFAULT 0, duration REAL NOT NULL DEFAULT 0);
+             CREATE TABLE history_sync (video_id TEXT PRIMARY KEY, account TEXT, remote_progress REAL, local_updated_at INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0);",
+        ).unwrap();
+        conn.execute("INSERT INTO history VALUES (?1, '{}', 123, 60, 600)", [VIDEO_ID]).unwrap();
+        conn.execute("INSERT INTO history_sync VALUES (?1, 'web', 60, 0, 0)", [VIDEO_ID]).unwrap();
+
+        migrate_history_sync(&conn);
+        migrate_history_sync(&conn);
+
+        write_local_progress(&mut conn, VIDEO_ID, 300.0, 600.0, NOW).unwrap();
+        merge_remote_history(&mut conn, "web", &[entry(Some(180.0))], None, NOW + 60_000, 0).unwrap();
+        assert_eq!(progress(&conn), Some(300.0));
     }
 }
 

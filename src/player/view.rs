@@ -318,13 +318,14 @@ impl Render for PlayerView {
                 canvas(
                     move |bounds, _, _| {
                         if let Some(m) = &mpv {
-                            // Render at the video's own resolution (capped at 1080p), or
-                            // smaller when the player shows it smaller: every frame is
-                            // converted, copied and uploaded, so pixels nobody sees cost
-                            // CPU, memory and GPU time. The GPU scales the image for display.
+                            // Render at the video's own resolution, or smaller when the
+                            // player shows it smaller: every frame is converted, copied and
+                            // uploaded, so pixels nobody sees cost CPU, memory and GPU time.
+                            // The GPU scales the image for display. A 1440p/4K stream only
+                            // renders above 1080p when the player is that large (#370).
                             let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);
                             if vw > 0.0 && vh > 0.0 {
-                                let cap = (1920.0 / vw).min(1080.0 / vh).min(1.0);
+                                let cap = (3840.0 / vw).min(2160.0 / vh).min(1.0);
                                 let aw = f32::from(bounds.size.width) * scale;
                                 let ah = f32::from(bounds.size.height) * scale;
                                 // enough to cover the player; cropping modes enlarge a part of the frame

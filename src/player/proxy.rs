@@ -390,9 +390,9 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
             break;
         }
         if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(300 * attempt));
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        if let Ok(mut r) = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() {
+        if let Ok(mut r) = agent(url).get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() {
             if r.status().as_u16() < 400 {
                 if let Ok(body) = r.body_mut().with_config().limit(16 << 20).read_to_string() {
                     let body: Arc<str> = body.into();
@@ -406,8 +406,11 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
         }
     }
     let Some(text) = text else {
-        conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
-        return Ok(());
+        // A DPI-shaped link can delay the TLS handshake past every retry. Let
+        // mpv's libcurl try the same playlist directly: its TLS fingerprint
+        // differs and it can succeed where our agent keeps timing out.
+        write!(conn, "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        return conn.flush();
     };
     let selected = text.contains("#EXT-X-STREAM-INF").then(|| select_master(&text, max_height, audio, prefer_avc)).flatten();
     let body = rewrite_playlist(p, url, selected.as_deref().unwrap_or(&text), max_height);
@@ -453,8 +456,10 @@ Connection: close
         }
     }
     let Some(r) = open_pass(url, range) else {
-        conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
-        return Ok(());
+        // Same fallback as for playlists: redirect the segment to mpv's
+        // libcurl instead of returning 502 when our agent cannot reach the CDN.
+        write!(conn, "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        return conn.flush();
     };
     let status = r.status().as_u16();
     let hdr = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -539,9 +544,9 @@ Connection: close
 fn open_pass(url: &str, range: Option<(u64, Option<u64>)>) -> Option<ureq::http::Response<ureq::Body>> {
     for attempt in 0..3u64 {
         if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(300 * attempt));
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        let mut req = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA);
+        let mut req = agent(url).get(url).header("User-Agent", crate::api::http::BROWSER_UA);
         let rg;
         if let Some((a, b)) = range {
             rg = match b {
@@ -558,26 +563,34 @@ fn open_pass(url: &str, range: Option<(u64, Option<u64>)>) -> Option<ureq::http:
     None
 }
 
-pub(super) fn agent() -> ureq::Agent {
+/// The agent to fetch `url` with: over the address family a googlevideo URL was
+/// handed out to (it only plays from that address), else the current one.
+pub(crate) fn agent(url: &str) -> ureq::Agent {
     static AGENT: crate::api::http::NetworkAgent = crate::api::http::NetworkAgent::new();
-    AGENT.get(&crate::store::settings_snapshot(), |builder| {
+    let settings = crate::store::settings_snapshot();
+    let family = crate::api::http::family_of_url(url)
+        .filter(|_| crate::store::proxy_setting().is_none())
+        .unwrap_or_else(|| crate::api::http::family(&settings));
+    AGENT.get_with(&settings, family, |builder| {
         builder
             .http_status_as_error(false)
-            .timeout_connect(Some(std::time::Duration::from_secs(10)))
+            .timeout_connect(Some(std::time::Duration::from_secs(3)))
             .timeout_recv_response(Some(std::time::Duration::from_secs(8)))
-            .timeout_recv_body(Some(std::time::Duration::from_secs(30)))
+            // Idle/read timeout, not a total-body budget: a slow but healthy
+            // segment can take minutes as long as bytes keep arriving.
+            .timeout_per_read(Some(std::time::Duration::from_secs(10)))
     })
 }
 
 /// Learns the total size with a 1-byte request when the API didn't provide it.
 fn probe_len(url: &str) -> Option<u64> {
-    let r = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).header("Range", "bytes=0-0").call().ok()?;
+    let r = agent(url).get(url).header("User-Agent", crate::api::http::BROWSER_UA).header("Range", "bytes=0-0").call().ok()?;
     let cr = r.headers().get("content-range")?.to_str().ok()?.to_string();
     cr.rsplit('/').next()?.trim().parse().ok()
 }
 
 fn fetch_range(url: &str, start: u64, end: u64) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    agent()
+    agent(url)
         .get(url)
         .header("User-Agent", crate::api::http::BROWSER_UA)
         .header("Range", &format!("bytes={start}-{end}"))
@@ -969,7 +982,7 @@ fn fetch_bytes(url: &str) -> Option<Body> {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(300 * attempt));
         }
-        let Ok(mut r) = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() else { continue };
+        let Ok(mut r) = agent(url).get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() else { continue };
         if r.status().as_u16() >= 400 {
             continue;
         }
