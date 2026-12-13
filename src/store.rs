@@ -5,10 +5,26 @@ use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Interface scale (1.0 = 100%): smallest, largest, step and default.
+pub const UI_SCALE_MIN: f32 = 0.5;
+pub const UI_SCALE_MAX: f32 = 1.5;
+pub const UI_SCALE_STEP: f32 = 0.05;
+pub const UI_SCALE_DEFAULT: f32 = 1.0;
+
+/// `cur` snapped to the `UI_SCALE_STEP` grid, moved `steps`, clamped to [UI_SCALE_MIN, UI_SCALE_MAX].
+pub fn ui_scale_step(cur: f32, steps: i32) -> f32 {
+    let step_percent = (UI_SCALE_STEP * 100.0).round() as i32;
+    let percent = (cur * 100.0).round() as i32;
+    let grid = ((percent as f32 / step_percent as f32).round() as i32) * step_percent;
+    let lo = (UI_SCALE_MIN * 100.0).round() as i32;
+    let hi = (UI_SCALE_MAX * 100.0).round() as i32;
+    (grid + steps * step_percent).clamp(lo, hi) as f32 / 100.0
+}
 
 pub const DEFAULT_UP_NEXT_THUMBNAIL_WIDTH: u32 = 168;
 pub const UP_NEXT_THUMBNAIL_SIZES: &[(u32, &str)] = &[(128, "Small"), (DEFAULT_UP_NEXT_THUMBNAIL_WIDTH, "Medium"), (208, "Large")];
@@ -42,10 +58,15 @@ pub struct Settings {
     pub codec_pref: String,
     pub default_speed: f64,
     pub remember_speed_per_channel: bool,
+    /// start the next video at the speed last picked
+    pub remember_speed: bool,
+    pub last_speed: Option<f64>,
     pub autoplay_next: bool,
     pub resume_playback: bool,
     pub volume: f64,
     pub hwdec: bool,
+    /// render video at its native size instead of downscaling it to the player
+    pub full_resolution: bool,
     pub audio_only: bool,
     pub captions_enabled: bool,
     pub captions_lang: String,
@@ -65,6 +86,8 @@ pub struct Settings {
     pub hide_shorts: bool,
     pub hide_live: bool,
     pub hide_upcoming: bool,
+    /// leave out videos only channel members can watch (#327)
+    pub hide_members_only: bool,
     pub hide_comments: bool,
     pub hide_related: bool,
     pub hide_watched_in_feed: bool,
@@ -79,6 +102,8 @@ pub struct Settings {
     pub blocked_channels: Vec<(String, String)>,
     /// (video_id, title) hidden via "Not interested"
     pub hidden_videos: Vec<(String, String)>,
+    /// draw a × on video cards that hides the video, like "Not interested"
+    pub hide_button_on_cards: bool,
     // Privacy
     pub history_enabled: bool,
     pub search_history_enabled: bool,
@@ -126,6 +151,8 @@ pub struct Settings {
     pub ipv4_only: bool,
     pub background_play: bool,
     pub independent_tab_playback: bool,
+    /// keep playing in the mini player when leaving a video page or closing its tab
+    pub miniplayer_on_leave: bool,
     // Tweaks (from YouTube patch sets like Morphe/ReVanced)
     pub ambient_mode: bool,
     /// show comments in the right sidebar and Up next below the player (normal 2-column mode)
@@ -151,14 +178,24 @@ pub struct Settings {
     pub aspect_mode: String,
     /// keep page scrollbars on screen instead of showing them on hover
     pub always_scrollbars: bool,
+    pub middle_click_scroll: bool,
+    /// glide the page after each mouse-wheel notch or scroll key instead of jumping a step
+    pub smooth_scrolling: bool,
     /// show the video title in the upper-left corner of the player when controls are visible
     pub show_player_title: bool,
     /// group subscriptions feed videos into day buckets (Today, Yesterday, ...)
     pub feed_group_by_day: bool,
     /// audio equalizer preset ("flat", "bass", "voice", "treble", "warm")
     pub eq_preset: String,
+    /// turn loud videos down to YouTube's static loudness reference
+    pub normalize_volume: bool,
     /// keep the tab bar visible even when only one tab is open
     pub always_show_tab_bar: bool,
+    /// hide local playlists in the "Save to playlist" menu when signed in (#335)
+    #[serde(default)]
+    pub only_youtube_playlists_in_save: bool,
+    /// delete the downloaded installer/package after updating
+    pub delete_installer_after_update: bool,
 }
 
 impl Default for Settings {
@@ -194,10 +231,13 @@ impl Default for Settings {
             codec_pref: "vp9".into(),
             default_speed: 1.0,
             remember_speed_per_channel: true,
+            remember_speed: true,
+            last_speed: None,
             autoplay_next: true,
             resume_playback: true,
             volume: 80.0,
             hwdec: true,
+            full_resolution: false,
             audio_only: false,
             captions_enabled: false,
             captions_lang: "en".into(),
@@ -211,12 +251,15 @@ impl Default for Settings {
             annotations: true,
             aspect_mode: "original".into(),
             always_scrollbars: false,
+            middle_click_scroll: false,
+            smooth_scrolling: true,
             dearrow_titles: false,
             dearrow_thumbnails: false,
             ryd: true,
             hide_shorts: false,
             hide_live: false,
             hide_upcoming: false,
+            hide_members_only: false,
             hide_comments: false,
             hide_related: false,
             hide_watched_in_feed: false,
@@ -229,6 +272,7 @@ impl Default for Settings {
             blocked_keywords: Vec::new(),
             blocked_channels: Vec::new(),
             hidden_videos: Vec::new(),
+            hide_button_on_cards: true,
             history_enabled: true,
             search_history_enabled: true,
             check_updates: true,
@@ -238,7 +282,10 @@ impl Default for Settings {
             feed_group_by_day: true,
             show_player_title: false,
             eq_preset: "flat".into(),
+            normalize_volume: false,
             always_show_tab_bar: false,
+            only_youtube_playlists_in_save: false,
+            delete_installer_after_update: true,
             download_dir: dirs::download_dir()
                 .map(|d| d.join("Stream Tube").to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -246,7 +293,7 @@ impl Default for Settings {
             download_format: "1080".into(),
             download_name: String::new(),
             external_player: String::new(),
-            ui_scale: 1.0,
+            ui_scale: UI_SCALE_DEFAULT,
             density: "default".into(),
             thumb_radius: 12.0,
             caption_size: 40,
@@ -266,6 +313,7 @@ impl Default for Settings {
             ipv4_only: true,
             background_play: true,
             independent_tab_playback: false,
+            miniplayer_on_leave: true,
             ambient_mode: true,
             swap_comments_related: false,
             shorts_in_player: false,
@@ -365,9 +413,13 @@ fn normalize_settings(s: &mut Settings) {
             s.default_quality = 1080;
         }
     }
-    s.ui_scale = s.ui_scale.clamp(0.75, 1.5);
+    // a stored 0 means unset; reset to 100% before clamping
     if s.ui_scale == 0.0 {
-        s.ui_scale = 1.0;
+        s.ui_scale = UI_SCALE_DEFAULT;
+    }
+    s.ui_scale = s.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+    if let Some(sp) = &mut s.last_speed {
+        *sp = sp.clamp(0.1, 5.0);
     }
 }
 
@@ -377,7 +429,14 @@ pub fn settings_snapshot() -> Arc<Settings> {
 
 static HISTORY_RECORDING_REVISION: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn bump_history_recording_revision() {
+    HISTORY_RECORDING_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn history_recording_revision() -> Option<u64> {
+    if crate::incognito::active() {
+        return None;
+    }
     let settings = settings_lock().read();
     settings.history_enabled.then(|| HISTORY_RECORDING_REVISION.load(Ordering::Relaxed))
 }
@@ -428,6 +487,16 @@ fn make_private(dir: &std::path::Path) {
 #[cfg(not(unix))]
 fn make_private(_dir: &std::path::Path) {}
 
+/// The "Data" folder next to the executable, when a `portable.txt` sits beside it.
+/// (The release zip's `streamtube.portable` only tells the updater how the app
+/// was installed; it doesn't move the profile.)
+#[cfg_attr(test, allow(dead_code))]
+pub fn portable_data_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.join("portable.txt").is_file().then(|| dir.join("Data"))
+}
+
 pub fn data_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
@@ -445,30 +514,45 @@ pub fn data_dir() -> PathBuf {
             let _ = std::fs::create_dir_all(&d);
             return d;
         }
-        let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        let d = base.join("StreamTube");
-        // carry over data from the app's previous name
-        let old = base.join("Ferrotube");
-        if !d.exists() && old.exists() {
-            let _ = std::fs::rename(&old, &d);
+        #[cfg(not(test))]
+        {
+            system_data_dir()
         }
-        let _ = std::fs::create_dir_all(&d);
-        make_private(&d);
-        // A -wal/-shm left without its database belongs to some other copy of it;
-        // SQLite would replay it onto whatever database is put there next and
-        // damage it, so drop it before anything opens the database.
-        if !d.join("streamtube.db").exists() {
-            let _ = std::fs::remove_file(d.join("streamtube.db-wal"));
-            let _ = std::fs::remove_file(d.join("streamtube.db-shm"));
-        }
-        if !d.join("streamtube.db").exists() && d.join("ferrotube.db").exists() {
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::rename(d.join(format!("ferrotube.db{ext}")), d.join(format!("streamtube.db{ext}")));
-            }
-        }
-        d
     })
     .clone()
+}
+
+#[cfg(not(test))]
+fn system_data_dir() -> PathBuf {
+    // portable mode (#371): with a portable.txt next to the executable, everything
+    // stays in a "Data" folder beside it, so the folder can move between drives
+    // and computers
+    if let Some(d) = portable_data_dir() {
+        let _ = std::fs::create_dir_all(&d);
+        return d;
+    }
+    let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+    let d = base.join("StreamTube");
+    // carry over data from the app's previous name
+    let old = base.join("Ferrotube");
+    if !d.exists() && old.exists() {
+        let _ = std::fs::rename(&old, &d);
+    }
+    let _ = std::fs::create_dir_all(&d);
+    make_private(&d);
+    // A -wal/-shm left without its database belongs to some other copy of it;
+    // SQLite would replay it onto whatever database is put there next and
+    // damage it, so drop it before anything opens the database.
+    if !d.join("streamtube.db").exists() {
+        let _ = std::fs::remove_file(d.join("streamtube.db-wal"));
+        let _ = std::fs::remove_file(d.join("streamtube.db-shm"));
+    }
+    if !d.join("streamtube.db").exists() && d.join("ferrotube.db").exists() {
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::rename(d.join(format!("ferrotube.db{ext}")), d.join(format!("streamtube.db{ext}")));
+        }
+    }
+    d
 }
 
 const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -796,7 +880,7 @@ pub struct HistoryEntry {
 }
 
 pub fn history_add(v: &VideoItem) {
-    if !settings_snapshot().history_enabled {
+    if crate::incognito::active() || !settings_snapshot().history_enabled {
         return;
     }
     let result = (|| -> Result<()> {
@@ -814,6 +898,23 @@ pub fn history_add(v: &VideoItem) {
     })();
     if let Err(error) = result {
         eprintln!("streamtube: could not save watch history: {error}");
+    }
+}
+
+/// Fills in a history entry saved before its details were known (a Short from
+/// the Shorts feed has no title until its page loads), keeping when it was
+/// watched. Entries that already have a title are left alone.
+pub fn history_fill_details(v: &VideoItem) {
+    if !settings_snapshot().history_enabled || v.title.is_empty() {
+        return;
+    }
+    let Ok(j) = serde_json::to_string(v) else { return };
+    let conn = db().lock();
+    if let Err(error) = conn.execute(
+        "UPDATE history SET json=?2 WHERE video_id=?1 AND json_extract(json, '$.title') = ''",
+        params![v.id, j],
+    ) {
+        eprintln!("streamtube: could not update watch history: {error}");
     }
 }
 
@@ -849,7 +950,7 @@ fn write_local_progress(conn: &mut Connection, video_id: &str, progress: f64, du
 }
 
 pub fn history_progress(video_id: &str, progress: f64, duration: f64) {
-    if !settings_snapshot().history_enabled || !progress.is_finite() || progress < 0.0 || !duration.is_finite() || duration < 0.0 {
+    if crate::incognito::active() || !settings_snapshot().history_enabled || !progress.is_finite() || progress < 0.0 || !duration.is_finite() || duration < 0.0 {
         return;
     }
     let result = write_local_progress(&mut db().lock(), video_id, progress, duration, chrono::Utc::now().timestamp_millis());
@@ -899,7 +1000,10 @@ pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
     .unwrap()
     .filter_map(Result::ok)
     .filter_map(|(j, t, p, d)| {
-        let v: VideoItem = serde_json::from_str(&j).ok()?;
+        let mut v: VideoItem = serde_json::from_str(&j).ok()?;
+        // entries saved before names were kept on one line
+        crate::api::json::one_line(&mut v.title);
+        crate::api::json::one_line(&mut v.channel_name);
         Some(HistoryEntry { video: v, watched_at: t, progress: p, duration: d })
     })
     .filter(|h| q.is_empty() || h.video.title.to_lowercase().contains(&q) || h.video.channel_name.to_lowercase().contains(&q))
@@ -917,6 +1021,22 @@ pub fn progress_map() -> HashMap<String, (f64, f64)> {
         .collect()
 }
 
+/// A video counts as watched once 90% of its length has played. A video with
+/// no known length (a live stream, or metadata that never arrived) never does.
+pub fn is_watched(progress: f64, duration: f64) -> bool {
+    duration.is_finite() && duration > 0.0 && progress.is_finite() && progress >= duration * 0.9
+}
+
+/// IDs of watched videos, for "Remove watched" in the queue. Reading the
+/// history table can take a moment, so callers do this off the UI thread.
+pub fn watched_ids() -> HashSet<String> {
+    let conn = db().lock();
+    let mut st = conn
+        .prepare("SELECT video_id FROM history WHERE duration > 0 AND progress >= duration * 0.9")
+        .unwrap();
+    st.query_map([], |r| r.get::<_, String>(0)).unwrap().filter_map(Result::ok).collect()
+}
+
 pub fn playback_position(video_id: &str) -> Option<(f64, f64)> {
     db().lock().query_row(
         "SELECT progress, duration FROM history WHERE video_id=?1",
@@ -926,6 +1046,9 @@ pub fn playback_position(video_id: &str) -> Option<(f64, f64)> {
 }
 
 pub fn resume_position(video_id: &str) -> Option<f64> {
+    if crate::incognito::active() {
+        return None;
+    }
     let (progress, duration) = playback_position(video_id)?;
     (progress > 10.0 && (duration <= 0.0 || progress < duration - 15.0)).then_some(progress)
 }
@@ -1297,7 +1420,7 @@ mod history_merge_tests {
 // ───────────────────────── search history ─────────────────────────
 
 pub fn search_history_add(q: &str) {
-    if !settings_snapshot().search_history_enabled || q.trim().is_empty() {
+    if crate::incognito::active() || !settings_snapshot().search_history_enabled || q.trim().is_empty() {
         return;
     }
     let _ = db().lock().execute(
@@ -1320,7 +1443,7 @@ pub fn search_history(prefix: &str, limit: usize) -> Vec<String> {
 /// Adds searches made on other devices without moving existing entries;
 /// `at` is when they should sort (older than anything searched here).
 pub fn search_history_merge_remote(q: &str, at: i64) -> bool {
-    if !settings_snapshot().search_history_enabled || q.trim().is_empty() {
+    if crate::incognito::active() || !settings_snapshot().search_history_enabled || q.trim().is_empty() {
         return false;
     }
     db().lock().execute("INSERT OR IGNORE INTO search_history VALUES (?1, ?2)", params![q.trim(), at]).map(|n| n > 0).unwrap_or(false)
@@ -1490,6 +1613,9 @@ pub fn is_playlist_saved(id: &str) -> bool {
 // ───────────────────────── per-channel speed ─────────────────────────
 
 pub fn channel_speed(channel_id: &str) -> Option<f64> {
+    if crate::incognito::active() {
+        return None;
+    }
     db().lock()
         .query_row("SELECT speed FROM channel_speed WHERE channel_id=?1", [channel_id], |r| r.get(0))
         .optional()
@@ -1498,6 +1624,9 @@ pub fn channel_speed(channel_id: &str) -> Option<f64> {
 }
 
 pub fn set_channel_speed(channel_id: &str, speed: f64) {
+    if crate::incognito::active() {
+        return;
+    }
     let _ = db().lock().execute(
         "INSERT INTO channel_speed VALUES (?1, ?2) ON CONFLICT(channel_id) DO UPDATE SET speed=excluded.speed",
         params![channel_id, speed],
@@ -1525,11 +1654,14 @@ pub fn is_filtered(v: &VideoItem, s: &Settings) -> bool {
     if s.hide_upcoming && v.is_upcoming {
         return true;
     }
+    if s.hide_members_only && v.is_members_only {
+        return true;
+    }
     if s.hidden_videos.iter().any(|(id, _)| id == &v.id) {
         return true;
     }
     if let Some(cid) = &v.channel_id {
-        if s.blocked_channels.iter().any(|(id, _)| id == cid) {
+        if is_blocked_channel(cid, s) {
             return true;
         }
     }
@@ -1542,18 +1674,55 @@ pub fn is_filtered(v: &VideoItem, s: &Settings) -> bool {
     false
 }
 
+/// Whether "Block channel" was used on this channel: its cards leave the feed
+/// and the search results, the way its videos do.
+pub fn is_blocked_channel(channel_id: &str, s: &Settings) -> bool {
+    s.blocked_channels.iter().any(|(id, _)| id == channel_id)
+}
+
 /// Local like state of a video: 1 liked, -1 disliked, 0 none.
 pub fn rating(video_id: &str) -> i8 {
+    if crate::incognito::active() {
+        return 0;
+    }
     kv_get(&format!("rating:{video_id}")).and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 pub fn set_rating(video_id: &str, r: i8) {
+    if crate::incognito::active() {
+        return;
+    }
     kv_set(&format!("rating:{video_id}"), &r.to_string());
 }
 
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn ui_scale_step_snaps_to_grid_and_clamps() {
+        assert_eq!(ui_scale_step(1.0, 1), 1.05);
+        assert_eq!(ui_scale_step(1.0, -1), 0.95);
+        assert_eq!(ui_scale_step(1.0, 0), 1.0);
+        assert_eq!(ui_scale_step(1.02, 1), 1.05);
+        assert_eq!(ui_scale_step(1.02, -1), 0.95);
+        assert_eq!(ui_scale_step(1.5, 1), UI_SCALE_MAX);
+        assert_eq!(ui_scale_step(0.5, -1), UI_SCALE_MIN);
+        assert_eq!(ui_scale_step(1.0, 100), UI_SCALE_MAX);
+        assert_eq!(ui_scale_step(1.0, -100), UI_SCALE_MIN);
+    }
+
+    #[test]
+    fn ui_scale_defaults_to_100_percent_and_clamps_to_50_150() {
+        let s = settings_from_value(serde_json::json!({}));
+        assert_eq!(s.ui_scale, UI_SCALE_DEFAULT);
+        let mut lo = settings_from_value(serde_json::json!({ "ui_scale": 0.1 }));
+        normalize_settings(&mut lo);
+        assert_eq!(lo.ui_scale, UI_SCALE_MIN);
+        let mut hi = settings_from_value(serde_json::json!({ "ui_scale": 9.0 }));
+        normalize_settings(&mut hi);
+        assert_eq!(hi.ui_scale, UI_SCALE_MAX);
+    }
 
     #[test]
     fn theater_settings_round_trip_and_default_to_off() {
@@ -1566,6 +1735,24 @@ mod settings_tests {
         let restored = settings_from_value(saved);
         assert!(restored.theater_mode);
         assert!(restored.theater_full_height);
+    }
+
+    #[test]
+    fn a_blocked_channel_is_found_by_its_id() {
+        let s = Settings { blocked_channels: vec![("UCa".into(), "A channel".into())], ..Settings::default() };
+        assert!(is_blocked_channel("UCa", &s));
+        assert!(!is_blocked_channel("UCb", &s));
+        assert!(!is_blocked_channel("UCa", &Settings::default()));
+    }
+
+    #[test]
+    fn miniplayer_on_leave_defaults_to_on_and_round_trips() {
+        let old = settings_from_value(serde_json::json!({}));
+        assert!(old.miniplayer_on_leave);
+
+        let off = Settings { miniplayer_on_leave: false, ..old };
+        let restored = settings_from_value(serde_json::to_value(off).unwrap());
+        assert!(!restored.miniplayer_on_leave);
     }
 
     #[test]
@@ -1671,6 +1858,26 @@ mod settings_tests {
         assert!(names.iter().any(|n| n.contains("damaged")), "the damaged file is kept: {names:?}");
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod watched_tests {
+    use super::is_watched;
+
+    #[test]
+    fn ninety_percent_of_the_length_counts_as_watched() {
+        assert!(!is_watched(0.0, 600.0));
+        assert!(!is_watched(539.9, 600.0));
+        assert!(is_watched(540.0, 600.0));
+        assert!(is_watched(600.0, 600.0));
+    }
+
+    #[test]
+    fn an_unknown_length_never_counts_as_watched() {
+        assert!(!is_watched(120.0, 0.0));
+        assert!(!is_watched(120.0, f64::NAN));
+        assert!(!is_watched(f64::NAN, 600.0));
     }
 }
 

@@ -197,8 +197,17 @@ pub fn check_now(manual: bool, cx: &mut App) {
     .detach();
 }
 
-/// Startup check, a few seconds after launch.
+/// Startup check, a few seconds after launch. Also cleans up any previously
+/// downloaded installer if `delete_installer_after_update` is enabled.
 pub fn check_on_startup(cx: &mut App) {
+    if store::settings_snapshot().delete_installer_after_update {
+        let dir = store::data_dir().join("update");
+        if dir.exists() {
+            std::thread::spawn(move || {
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        }
+    }
     if !store::settings_snapshot().check_updates {
         return;
     }

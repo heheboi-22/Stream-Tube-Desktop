@@ -6,7 +6,7 @@ on the approach before you spend time on it.
 
 ## Building
 
-See [Building](README.md#building) in the README. In short: Rust 1.85 or newer,
+See [Building](README.md#building) in the README. In short: Rust 1.92 or newer,
 `libmpv-2.dll` in `third_party/mpv/` on Windows (or libmpv from your package
 manager on Linux), then:
 
@@ -29,6 +29,17 @@ cargo test --release
   one, say why in the PR.
 - **Keep `Cargo.lock` in the PR** if you changed dependencies; CI builds with `--locked`.
 
+## Translations
+
+The interface text lives in `src/i18n/locales/`, one JSON file per language. Each
+key is the English text and each value is its translation. Keep placeholders such
+as `{0}` or `{title}` as they are. Text that has no translation shows in English.
+
+To add a language, copy one of the files, translate it, and add the language to
+`src/i18n.rs` the way the others are (search it for `Vietnamese` to see each place).
+Translators are credited next to their language in the picker (`app_language` in
+`src/ui/pages/settings.rs`). Check the result in *Settings → General → App language*.
+
 ## Things that won't be merged
 
 - Telemetry, analytics, crash reporting or anything else that sends data
@@ -40,9 +51,9 @@ cargo test --release
 
 ## Pull request checks
 
-Every pull request is built and tested on Windows and Linux. The Linux check also
-builds the `.deb`, `.rpm` and AppImage. A PR needs both checks to pass before it
-can be merged.
+Every pull request is built on Windows and Linux, and the tests run on Windows. The
+Linux check also builds the `.deb`, `.rpm` and AppImage and checks that the `.deb`
+installs. A PR needs both checks to pass before it can be merged.
 
 ## Reporting bugs
 

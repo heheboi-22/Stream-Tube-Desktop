@@ -63,7 +63,7 @@ impl FeedPage {
         };
         s.load_cached();
         let stale = s.feed.updated_at.map(|t| crate::api::json::now() - t > 30 * 60).unwrap_or(true);
-        if crate::api::auth::signed_in() || (stale && !store::subscriptions().is_empty()) {
+        if !crate::incognito::active() && (crate::api::auth::signed_in() || (stale && !store::subscriptions().is_empty())) {
             s.refresh(cx);
         }
         s
@@ -265,6 +265,9 @@ impl FeedPage {
 
 impl Render for FeedPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::incognito::active() {
+            return incognito_state("Subscriptions are hidden while Incognito is on.", cx).into_any_element();
+        }
         self.clear_stale_account_feed();
         let p = pal(cx);
         let s = store::settings_snapshot();
@@ -348,7 +351,26 @@ impl Render for FeedPage {
 
         let rows = self.rows.clone();
         let body = if rows.is_empty() {
-            if self.refreshing { spinner(cx).into_any_element() } else { empty_state("inbox", "No videos", "", cx).into_any_element() }
+            if self.refreshing {
+                spinner(cx).into_any_element()
+            } else if kind == Kind::Shorts && !s.feed_include_shorts && (self.profile.is_some() || self.account_feed.is_none()) {
+                // Shorts are only fetched when the feed includes them (#275): say so
+                // instead of a bare "No videos", and offer to turn them on
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(empty_state("zap", "No videos", "", cx))
+                    .child(pill("include-shorts", Some("zap"), "Include Shorts in feed", cx).on_click(cx.listener(|this, _, _, cx| {
+                        store::update_settings(|s| s.feed_include_shorts = true);
+                        this.refresh(cx);
+                        cx.notify();
+                    })))
+                    .into_any_element()
+            } else {
+                empty_state("inbox", "No videos", "", cx).into_any_element()
+            }
         } else {
             list(self.scroll.clone(), move |index, _, cx| {
                 match &rows[index] {
@@ -488,6 +510,9 @@ impl ChannelsPage {
 
 impl Render for ChannelsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::incognito::active() {
+            return incognito_state("Subscriptions are hidden while Incognito is on.", cx).into_any_element();
+        }
         localize_placeholder(&self.filter, "Filter channels", window, cx);
         let p = pal(cx);
         let q = self.filter.read(cx).value().to_lowercase();
@@ -610,5 +635,6 @@ impl Render for ChannelsPage {
                     .child(list),
             ),
         )
+        .into_any_element()
     }
 }

@@ -1,0 +1,86 @@
+name: Android release
+
+# Builds the signed APK on GitHub's runners (unit tests first) and publishes it as its own
+# release, with SHA256SUMS.txt and a signed build provenance attestation. The in-app updater
+# reads the version from the APK's file name.
+#
+# Start it by pushing a tag that matches versionName in app/build.gradle.kts:
+#   git tag android-v1.0.1 && git push origin android-v1.0.1
+
+on:
+  push:
+    tags: ["android-v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches versionName
+        id: v
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(grep -m1 'versionName' Android/StreamTube-Android/app/build.gradle.kts | cut -d'"' -f2)
+          if [ "$TAG" != "android-v$version" ]; then
+            echo "::error::tag $TAG does not match versionName ($version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: check
+    uses: ./.github/workflows/android.yml
+    secrets: inherit
+
+  publish:
+    needs: [check, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: streamtube-android
+          path: dist
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          ls -l
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: "dist/*"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          notes="Android/RELEASE_NOTES.md"
+          args=(--title "Stream Tube for Android $VERSION" --verify-tag --latest=false)
+          if [ -f "$notes" ]; then args+=(--notes-file "$notes"); else args+=(--generate-notes); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* "${args[@]}"
+          fi

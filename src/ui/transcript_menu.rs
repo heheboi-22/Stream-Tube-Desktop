@@ -19,6 +19,7 @@ pub(super) fn open_picker(
     cx: &mut App,
 ) {
     let picker = cx.new(|cx| TrackMenu::new(video.clone(), format, pos, window, cx));
+    cx.set_global(crate::ui::app::MenuWindow(Some(window.window_handle())));
     cx.set_global(OpenMenu(Some((pos, MenuContent::View(picker.into())))));
     cx.refresh_windows();
 }

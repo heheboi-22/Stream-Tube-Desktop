@@ -17,6 +17,9 @@ pub struct Watched(pub HashMap<String, (f64, f64)>);
 impl Global for Watched {}
 
 pub fn watched_progress(id: &str, cx: &App) -> Option<f32> {
+    if crate::incognito::active() {
+        return None;
+    }
     let (p, d) = *cx.try_global::<Watched>()?.0.get(id)?;
     if d > 0.0 {
         Some((p / d).clamp(0.0, 1.0) as f32)
@@ -26,6 +29,9 @@ pub fn watched_progress(id: &str, cx: &App) -> Option<f32> {
 }
 
 pub fn is_watched(id: &str, cx: &App) -> bool {
+    if crate::incognito::active() {
+        return false;
+    }
     cx.try_global::<Watched>().map(|w| w.0.contains_key(id)).unwrap_or(false)
 }
 
@@ -60,7 +66,15 @@ pub fn branded(v: &VideoItem, cx: &mut App) -> (String, String) {
                     blocking(move || crate::api::services::dearrow_branding(&id2)).await;
                     // cached now; dropping the mark lets it be looked up again if the cache is trimmed
                     pending().lock().remove(&id);
-                    let _ = cx.update(|cx| cx.refresh_windows());
+                    // A page of cards asks for dozens of these at once: redraw once for
+                    // the answers that arrive together, not once per card (each redraw
+                    // lays out every view in the window).
+                    static REDRAW_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !REDRAW_PENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                        REDRAW_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let _ = cx.update(|cx| cx.refresh_windows());
+                    }
                 })
                 .detach();
             }
@@ -89,6 +103,21 @@ pub fn meta_line(v: &VideoItem) -> String {
         parts.push(crate::api::json::relative_from_ts(ts));
     }
     parts.join(", ")
+}
+
+/// youtube.com's green "Members only" line under a video's details.
+fn members_only_label(v: &VideoItem, p: Pal) -> Option<Div> {
+    v.is_members_only.then(|| {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.members)
+            .child(icon("circle-star").size_3p5().text_color(p.members))
+            .child(t("Members only"))
+    })
 }
 
 fn badge(v: &VideoItem, cx: &App) -> Option<AnyElement> {
@@ -158,19 +187,25 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
 pub fn download_menu_items(video: &VideoItem, anchor: Point<Pixels>) -> Vec<MenuItem> {
     let mut items: Vec<_> = crate::downloads::FORMATS
         .iter()
-        .map(|&(format, label)| {
+        .map(|&(format, label, group)| {
             let video = video.clone();
             let icon = if format == "audio" { "music" } else { "film" };
             MenuItem::new(icon, t(label), move |_, cx| {
                 crate::downloads::start(video.clone(), Some(format.into()), cx);
             })
+            // lines between the recommended, MP4, any-codec and audio-only groups
+            .divider(group)
         })
         .collect();
-    for &(format, label) in crate::downloads::TRANSCRIPTS {
+    for (i, &(format, label)) in crate::downloads::TRANSCRIPTS.iter().enumerate() {
         let video = video.clone();
-        items.push(MenuItem::new("captions", t(label), move |window, cx| {
-            super::transcript_menu::open_picker(anchor, &video, format, window, cx);
-        }));
+        items.push(
+            MenuItem::new("captions", t(label), move |window, cx| {
+                super::transcript_menu::open_picker(anchor, &video, format, window, cx);
+            })
+            // the transcripts are a group of their own
+            .divider(i == 0),
+        );
     }
     items
 }
@@ -197,6 +232,10 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     let v2 = v.clone();
     if save_to_watch_later {
         items.push(MenuItem::new("clock", t("Save to Watch later"), move |_, cx| {
+            if crate::incognito::active() {
+                toast(cx, t("Turn off Incognito to save videos to playlists"));
+                return;
+            }
             let local = store::playlists().into_iter().find(|p| p.protected && p.name == "Watch later");
             if let Some(wl) = &local {
                 store::playlist_add(wl.id, &v2);
@@ -247,18 +286,8 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     extras.push(MenuItem::new("globe", t("Open on YouTube"), move |_, _| {
         let _ = open::that(format!("https://www.youtube.com/watch?v={id2}"));
     }));
-    let hid_id = v.id.clone();
-    let hid_title = v.title.clone();
-    items.push(MenuItem::new("eye-off", t("Not interested"), move |_, cx| {
-        let (id, title) = (hid_id.clone(), hid_title.clone());
-        store::update_settings(|s| {
-            if !s.hidden_videos.iter().any(|(i, _)| *i == id) {
-                s.hidden_videos.push((id, title));
-            }
-        });
-        toast(cx, t("Video hidden. Manage in Settings → Content filters"));
-        cx.refresh_windows();
-    }));
+    let hid = v.clone();
+    items.push(MenuItem::new("eye-off", t("Not interested"), move |_, cx| hide_video(&hid, cx)));
     if let Some(cid) = v.channel_id.clone() {
         let name = v.channel_name.clone();
         items.push(MenuItem::new("ban", t("Don't recommend channel"), move |_, cx| {
@@ -282,6 +311,43 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     }
     items.extend(extras);
     items
+}
+
+/// Hides a video from feeds ("Not interested"): adds it to `hidden_videos`.
+fn hide_video(v: &VideoItem, cx: &mut App) {
+    let (id, title) = (v.id.clone(), v.title.clone());
+    store::update_settings(|s| {
+        if !s.hidden_videos.iter().any(|(i, _)| *i == id) {
+            s.hidden_videos.push((id, title));
+        }
+    });
+    toast(cx, t("Video hidden. Manage in Settings → Content filters"));
+    cx.refresh_windows();
+}
+
+/// Top-right × on a video card; same as "Not interested". Hidden once the video is hidden.
+fn hide_button(id: SharedString, v: &VideoItem, cx: &App) -> Stateful<Div> {
+    let p = pal(cx);
+    let v = v.clone();
+    div()
+        .id(id)
+        .absolute()
+        .top(px(8.))
+        .right(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(hsla(0., 0., 0., 0.55))
+        .hover(move |s| s.bg(p.hover))
+        .child(icon("x").size_3p5().text_color(white()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            hide_video(&v, cx);
+        })
 }
 
 fn is_watched_in_history(id: &str) -> bool {
@@ -320,16 +386,21 @@ fn right_click_menu(v: &VideoItem, extra: MenuExtra) -> impl Fn(&MouseDownEvent,
     let v = v.clone();
     move |ev, window, cx| {
         cx.stop_propagation();
-        let selected = gpui_kit::base::TextSelection::selected_text(window, cx).trim().to_string();
-        let mut items = Vec::new();
-        if !selected.is_empty() {
-            items.push(MenuItem::new("copy", t("Copy"), move |_, cx| {
-                copy_text_to_clipboard(selected.clone(), cx);
-            }));
-        }
+        let mut items = selected_text_item(window, cx);
         items.extend(menu_with(&v, &extra));
         open_menu(ev.position, items, window, cx);
     }
+}
+
+/// "Copy" for text selected in the window: it leads a card's right-click menu.
+fn selected_text_item(window: &mut Window, cx: &mut App) -> Vec<MenuItem> {
+    let selected = gpui_kit::base::TextSelection::selected_text(window, cx).trim().to_string();
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    vec![MenuItem::new("copy", t("Copy"), move |_, cx| {
+        copy_text_to_clipboard(selected.clone(), cx);
+    })]
 }
 
 /// The lighter rounded background that appears behind a card under the pointer. It
@@ -349,11 +420,10 @@ fn hover_backdrop(cx: &App) -> impl IntoElement {
         .group_hover("card", |s| s.visible())
 }
 
-/// The three-dots button, shown while the pointer is over its card; `extra` items go
-/// into the menu after "Save to playlist…".
-fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App) -> Stateful<Div> {
+/// A card's three-dots button, shown while the pointer is over the card. `menu`
+/// is built when the button opens it.
+fn menu_button(id: SharedString, menu: impl Fn() -> Vec<MenuItem> + 'static, cx: &App) -> Stateful<Div> {
     let p = pal(cx);
-    let v = v.clone();
     div()
         .id(id)
         .flex()
@@ -370,11 +440,20 @@ fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |ev, window, cx| {
             cx.stop_propagation();
-            open_menu(ev.position(), menu_with(&v, &extra), window, cx);
+            open_menu(ev.position(), menu(), window, cx);
         })
 }
 
+/// A video card's three-dots button; `extra` items go into the menu after
+/// "Save to playlist…".
+fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App) -> Stateful<Div> {
+    let v = v.clone();
+    menu_button(id, move || menu_with(&v, &extra), cx)
+}
+
 fn watch_route(v: &VideoItem) -> Route {
+    // the title a background tab opened from this card shows (#386)
+    crate::ui::app::remember_title(&v.id, &v.title);
     match &v.playlist_id {
         // a show's own list ("OL…") plays the latest episode with the episodes queued,
         // a YouTube Mix ("RD…") the song with the radio queued after it
@@ -397,7 +476,7 @@ fn video_title(id: impl Into<ElementId>, title: String) -> Stateful<Div> {
         .child(gpui_kit::base::SelectableText::new(id, title))
 }
 
-fn middle_click_tab(route: Route) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+pub(crate) fn middle_click_tab(route: Route) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     move |event, window, cx| {
         if let ClickEvent::Mouse(click) = event {
             if click.down.button == MouseButton::Middle && click.up.button == MouseButton::Middle {
@@ -453,6 +532,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
         })
         .child(hover_backdrop(cx))
         .child(thumbnail(v, thumb, width, h, px(12.), cx))
+        .when(store::settings_snapshot().hide_button_on_cards, |d| d.child(hide_button(SharedString::from(format!("vh-{}", v.id)), v, cx)))
         .child(
             div()
                 .flex()
@@ -506,7 +586,8 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                                     .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("vcn-{}", v.id)), v.channel_name.clone())),
                             )
                         })
-                        .child(div().text_sm().text_color(p.text2).truncate().child(meta)),
+                        .child(div().text_sm().text_color(p.text2).truncate().child(meta))
+                        .children(members_only_label(v, p)),
                 )
                 .child(more_button(SharedString::from(format!("vm-{}", v.id)), v, cx)),
         )
@@ -541,6 +622,7 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
         })
         .child(hover_backdrop(cx))
         .child(thumbnail(v, thumb, width, h, px(12.), cx))
+        .when(store::settings_snapshot().hide_button_on_cards, |d| d.child(hide_button(SharedString::from(format!("sh-{}", v.id)), v, cx)))
         .child(
             div()
                 .flex()
@@ -601,6 +683,7 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
                         .child(more_button(SharedString::from(format!("vrm-{}", v.id)), v, cx)),
                 )
                 .child(div().text_xs().text_color(p.text2).child(meta))
+                .children(members_only_label(v, p))
                 .when(!v.channel_name.is_empty(), |d| {
                     let cr = channel_route.clone();
                     d.child(
@@ -706,7 +789,8 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
                         })
                         .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("crn-{}", v.id)), v.channel_name.clone()))
                 })
-                .child(div().text_xs().text_color(p.text2).truncate().child(meta_line(v))),
+                .child(div().text_xs().text_color(p.text2).truncate().child(meta_line(v)))
+                .children(members_only_label(v, p)),
         )
         .child(more_button_with(SharedString::from(format!("crm-{}", v.id)), v, extra, cx))
         .into_any_element()
@@ -714,11 +798,55 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
 
 // ───────────────────────── channel & playlist ─────────────────────────
 
+/// A channel's menu, the same on its cards as on its page: its link, YouTube,
+/// and blocking it everywhere, or taking that back.
+pub fn channel_menu_items(c: &ChannelItem) -> Vec<MenuItem> {
+    let (id, id2) = (c.id.clone(), c.id.clone());
+    let mut items = vec![
+        MenuItem::new("link", t("Copy channel link"), move |_, cx| {
+            copy_to_clipboard(format!("https://www.youtube.com/channel/{id}"), cx)
+        }),
+        MenuItem::new("globe", t("Open on YouTube"), move |_, _| {
+            let _ = open::that(format!("https://www.youtube.com/channel/{id2}"));
+        }),
+    ];
+    let (id, name) = (c.id.clone(), c.name.clone());
+    if store::is_blocked_channel(&c.id, &store::settings_snapshot()) {
+        items.push(MenuItem::new("circle-check", t("Unblock channel"), move |_, cx| {
+            store::update_settings(|s| s.blocked_channels.retain(|(i, _)| *i != id));
+            cx.refresh_windows();
+        }));
+    } else {
+        items.push(MenuItem::new("ban", t("Block channel (hide everywhere)"), move |_, cx| {
+            store::update_settings(|s| {
+                if !s.blocked_channels.iter().any(|(i, _)| *i == id) {
+                    s.blocked_channels.push((id.clone(), name.clone()));
+                }
+            });
+            toast(cx, t("Channel blocked. Manage in Settings → Content filters"));
+            cx.refresh_windows();
+        }));
+    }
+    items
+}
+
+/// A right click on a channel card opens the same menu as its three-dots button.
+fn channel_right_click(c: &ChannelItem) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let c = c.clone();
+    move |ev, window, cx| {
+        cx.stop_propagation();
+        let mut items = selected_text_item(window, cx);
+        items.extend(channel_menu_items(&c));
+        open_menu(ev.position, items, window, cx);
+    }
+}
+
 pub fn channel_row(c: &ChannelItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
     let p = pal(cx);
     let id = c.id.clone();
     let subscribed = store::is_subscribed(&c.id);
     let c2 = c.clone();
+    let c3 = c.clone();
     div()
         .id(SharedString::from(format!("ch-{}", c.id)))
         .flex()
@@ -727,6 +855,8 @@ pub fn channel_row(c: &ChannelItem, thumb_w: Pixels, cx: &mut App) -> AnyElement
         .w_full()
         .py_2()
         .cursor_pointer()
+        .group("card")
+        .on_mouse_down(MouseButton::Right, channel_right_click(c))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
                 return;
@@ -757,6 +887,7 @@ pub fn channel_row(c: &ChannelItem, thumb_w: Pixels, cx: &mut App) -> AnyElement
                 }),
         )
         .child(subscribe_button(SharedString::from(format!("chs-{}", c.id)), &c2, subscribed, cx))
+        .child(menu_button(SharedString::from(format!("chm-{}", c.id)), move || channel_menu_items(&c3), cx))
         .into_any_element()
 }
 
@@ -774,9 +905,52 @@ pub fn sync_subscription(channel_id: String, on: bool, cx: &mut App) {
     .detach();
 }
 
+/// The channel subscribed to last and when, so its bell rings once (youtube.com).
+static JUST_SUBSCRIBED: Mutex<Option<(String, u64, std::time::Instant)>> = Mutex::new(None);
+
+/// The bell animation's serial while the channel was subscribed to a moment ago.
+fn bell_ring(channel_id: &str) -> Option<u64> {
+    JUST_SUBSCRIBED
+        .lock()
+        .as_ref()
+        .filter(|(id, _, at)| id == channel_id && at.elapsed() < std::time::Duration::from_millis(1500))
+        .map(|(_, serial, _)| *serial)
+}
+
+pub(crate) fn set_subscribed(c: &ChannelItem, on: bool, cx: &mut App) {
+    if on {
+        store::subscribe(&c.id, &c.name, c.avatar.as_deref());
+        let mut last = JUST_SUBSCRIBED.lock();
+        let serial = last.as_ref().map_or(0, |(_, serial, _)| serial + 1);
+        *last = Some((c.id.clone(), serial, std::time::Instant::now()));
+        drop(last);
+        toast(cx, tf!("Subscribed to {0}", c.name));
+    } else {
+        store::unsubscribe(&c.id);
+        toast(cx, tf!("Unsubscribed from {0}", c.name));
+    }
+    sync_subscription(c.id.clone(), on, cx);
+    cx.refresh_windows();
+}
+
+/// youtube.com's Subscribe button: black "Subscribe", grey "Subscribed" with a
+/// bell (it rings once on subscribing) and a menu to unsubscribe from, so one
+/// stray click doesn't drop the channel.
 pub fn subscribe_button(id: SharedString, c: &ChannelItem, subscribed: bool, cx: &App) -> AnyElement {
     let p = pal(cx);
     let c = c.clone();
+    let subscribed = !crate::incognito::active() && subscribed;
+    let bell = icon("bell").size_4().text_color(p.text);
+    let bell = match bell_ring(&c.id).filter(|_| subscribed) {
+        Some(serial) => bell
+            .with_animation(("bell-ring", serial), Animation::new(std::time::Duration::from_millis(900)), |bell, t| {
+                // a swing that dies down
+                let swing = (t * std::f32::consts::TAU * 3.0).sin() * (1.0 - t) * 0.45;
+                bell.with_transformation(Transformation::rotate(radians(swing)))
+            })
+            .into_any_element(),
+        None => bell.into_any_element(),
+    };
     div()
         .id(id)
         .flex()
@@ -789,21 +963,41 @@ pub fn subscribe_button(id: SharedString, c: &ChannelItem, subscribed: bool, cx:
         .cursor_pointer()
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
-        .when(subscribed, |d| d.bg(p.chip).text_color(p.text).hover(move |s| s.bg(p.hover)).child(icon("bell").size_4()).child(t("Subscribed")))
-        .when(!subscribed, |d| d.bg(p.chip_active_bg).text_color(p.chip_active_fg).child(t("Subscribe")))
+        .when(subscribed, move |d| {
+            d.bg(p.chip)
+                .text_color(p.text)
+                .pr_3()
+                .hover(move |s| s.bg(p.hover))
+                .active(move |s| s.bg(p.pressed()))
+                .child(bell)
+                .child(t("Subscribed"))
+                .child(icon("chevron-down").size_4().text_color(p.text))
+        })
+        .when(!subscribed, |d| {
+            d.bg(p.chip_active_bg)
+                .text_color(p.chip_active_fg)
+                .hover(|s| s.opacity(0.85))
+                .active(|s| s.opacity(0.7))
+                .child(t("Subscribe"))
+        })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
+        .on_click(move |ev, window, cx| {
             cx.stop_propagation();
-            let on = !store::is_subscribed(&c.id);
-            if on {
-                store::subscribe(&c.id, &c.name, c.avatar.as_deref());
-                toast(cx, tf!("Subscribed to {0}", c.name));
-            } else {
-                store::unsubscribe(&c.id);
-                toast(cx, tf!("Unsubscribed from {0}", c.name));
+            if crate::incognito::active() {
+                toast(cx, t("Turn off Incognito to subscribe to channels"));
+                return;
             }
-            sync_subscription(c.id.clone(), on, cx);
-            cx.refresh_windows();
+            if store::is_subscribed(&c.id) {
+                let c = c.clone();
+                open_menu(
+                    ev.position(),
+                    vec![MenuItem::new("user-minus", t("Unsubscribe"), move |_, cx| set_subscribed(&c, false, cx))],
+                    window,
+                    cx,
+                );
+            } else {
+                set_subscribed(&c, true, cx);
+            }
         })
         .into_any_element()
 }
@@ -812,8 +1006,11 @@ pub fn channel_card(c: &ChannelItem, width: Pixels, cx: &mut App) -> AnyElement 
     let p = pal(cx);
     let id = c.id.clone();
     let subscribed = store::is_subscribed(&c.id);
+    let c2 = c.clone();
     div()
         .id(SharedString::from(format!("cc-{}", c.id)))
+        .relative()
+        .group("card")
         .flex()
         .flex_col()
         .items_center()
@@ -821,6 +1018,7 @@ pub fn channel_card(c: &ChannelItem, width: Pixels, cx: &mut App) -> AnyElement 
         .w(width)
         .py_4()
         .cursor_pointer()
+        .on_mouse_down(MouseButton::Right, channel_right_click(c))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
                 return;
@@ -831,6 +1029,14 @@ pub fn channel_card(c: &ChannelItem, width: Pixels, cx: &mut App) -> AnyElement 
         .child(div().text_base().text_color(p.text).text_center().text_ellipsis().line_clamp(1).child(gpui_kit::base::SelectableText::new(SharedString::from(format!("ccn-{}", c.id)), c.name.clone())))
         .when_some(c.subscribers_text.clone().filter(|_| !store::settings_snapshot().hide_subscriber_counts), |d, s| d.child(div().text_xs().text_color(p.text2).child(s)))
         .child(subscribe_button(SharedString::from(format!("ccs-{}", c.id)), c, subscribed, cx))
+        // the menu button sits in the corner while the pointer is over the card
+        .child(
+            div()
+                .absolute()
+                .top_1()
+                .right_1()
+                .child(menu_button(SharedString::from(format!("ccm-{}", c.id)), move || channel_menu_items(&c2), cx)),
+        )
         .into_any_element()
 }
 

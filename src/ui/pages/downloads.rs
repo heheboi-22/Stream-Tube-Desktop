@@ -18,7 +18,9 @@ impl DownloadsPage {
 impl Render for DownloadsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
-        let jobs = cx.default_global::<Downloads>().jobs.lock().clone();
+        // read, not `default_global` (that counts as a change and redrew the
+        // window on every frame while this page was open)
+        let jobs = cx.try_global::<Downloads>().map(|d| d.jobs.lock().clone()).unwrap_or_default();
         let dir = store::settings_snapshot().download_dir.clone();
         let ytdlp = crate::api::streams::ytdlp_path().is_some();
         let radius = rems(0.5 * thumbnail_corner_scale());

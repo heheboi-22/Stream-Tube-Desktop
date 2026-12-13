@@ -44,12 +44,17 @@ impl Global for Downloads {}
 
 pub const TRANSCRIPTS: &[(&str, &str)] = &[("txt", "Transcript (.txt)"), ("srt", "Subtitles (.srt)")];
 
-pub const FORMATS: &[(&str, &str)] = &[
-    ("1080", "1080p (recommended)"),
-    ("best", "Best available (up to 4K, large files)"),
-    ("720", "Up to 720p"),
-    ("480", "Up to 480p"),
-    ("audio", "Audio only"),
+/// Download formats: (id, label, whether the menu starts a new group with it).
+pub const FORMATS: &[(&str, &str, bool)] = &[
+    ("1080", "1080p (recommended)", false),
+    ("mp4", "MP4 (H.264 + AAC, 1080p)", true),
+    ("mp4-720", "MP4 (H.264 + AAC, 720p)", false),
+    ("mp4-480", "MP4 (H.264 + AAC, 480p)", false),
+    ("mp4-360", "MP4 (H.264 + AAC, 360p)", false),
+    ("best", "Best available (up to 4K, large files)", true),
+    ("720", "Up to 720p", false),
+    ("480", "Up to 480p", false),
+    ("audio", "Audio only", true),
 ];
 
 /// Starts several downloads, asking for the folder at most once.
@@ -285,6 +290,28 @@ fn custom_name(video: &crate::api::types::VideoItem, template: &str) -> Option<S
     (!name.is_empty()).then_some(name)
 }
 
+/// yt-dlp's format selector for a download format.
+fn ytdlp_format(format: &str) -> String {
+    match format {
+        "audio" => "bestaudio[ext=m4a]/bestaudio".to_string(),
+        // one file with video and audio (no FFmpeg needed)
+        "single" => "b".to_string(),
+        // H.264 + AAC in an MP4 file, which TVs and older players can open (#301).
+        // Both fallbacks keep the promise: the first prefers the right codecs in
+        // an MP4 container, the second takes a muxed MP4 instead of VP9/AV1.
+        "mp4" => mp4_format(1080),
+        // the smaller MP4 choices, "mp4-720" and so on (#434)
+        f if f.starts_with("mp4-") => mp4_format(f[4..].parse().unwrap_or(1080)),
+        "best" => "bv*+ba/b".to_string(),
+        h => format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
+    }
+}
+
+/// The MP4 format selector capped at `height`, see [`ytdlp_format`].
+fn mp4_format(height: u16) -> String {
+    format!("bv*[height<={height}][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]/b[height<={height}][ext=mp4]")
+}
+
 fn run_job(job: &Job, track: Option<&CaptionTrack>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
     let s = store::settings_snapshot();
     // yt-dlp reads % in the output name as a template
@@ -297,13 +324,7 @@ fn run_job(job: &Job, track: Option<&CaptionTrack>, cancel: &AtomicBool, progres
     }
     let url = format!("https://www.youtube.com/watch?v={}", job.video.id);
     if let Some(bin) = streams::ytdlp_path() {
-        let fmt = match job.format.as_str() {
-            "audio" => "bestaudio[ext=m4a]/bestaudio".to_string(),
-            // one file with video and audio (no FFmpeg needed)
-            "single" => "b".to_string(),
-            "best" => "bv*+ba/b".to_string(),
-            h => format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
-        };
+        let fmt = ytdlp_format(&job.format);
         let res = ytdlp_download(&bin, &dir, &url, &fmt, job, &s, ytdlp_name.as_deref(), None, cancel, progress);
         return match res {
             // YouTube wants a signed-in viewer: retry with the browser sign-in's
@@ -327,12 +348,14 @@ fn run_job(job: &Job, track: Option<&CaptionTrack>, cancel: &AtomicBool, progres
 /// videos made for kids.
 #[allow(clippy::too_many_arguments)]
 fn ytdlp_download(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, job: &Job, s: &store::Settings, ytdlp_name: Option<&str>, cookies: Option<&std::path::Path>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
-        let res = match ytdlp_run(bin, dir, url, fmt, s, &[], ytdlp_name, cookies, cancel, progress) {
+        // The MP4 options ("mp4", "mp4-720"…) promise a plain MP4 even when yt-dlp has to merge.
+        let merge_mp4 = job.format.starts_with("mp4");
+        let res = match ytdlp_run(bin, dir, url, fmt, s, &[], merge_mp4, ytdlp_name, cookies, cancel, progress) {
             Err(e) if e.to_string().contains("403") && !cancel.load(Ordering::SeqCst) => {
                 // a stream URL was refused: retry preferring the HLS formats, which don't need a PO token
                 progress(0.0, translate("Retrying…"));
                 let hls = format!("{}/{}", fmt.replace("bv*", "bv*[protocol^=m3u8]"), fmt);
-                ytdlp_run(bin, dir, url, &hls, s, &[], ytdlp_name, cookies, cancel, progress)
+                ytdlp_run(bin, dir, url, &hls, s, &[], merge_mp4, ytdlp_name, cookies, cancel, progress)
             }
             other => other,
         };
@@ -341,7 +364,7 @@ fn ytdlp_download(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, job: &
                 // videos made for kids are refused to yt-dlp's default clients;
                 // the iOS client still serves them (its HLS formats need no PO token)
                 progress(0.0, translate("Retrying…"));
-                match ytdlp_run(bin, dir, url, fmt, s, &["--extractor-args", YTDLP_IOS], ytdlp_name, cookies, cancel, progress) {
+                match ytdlp_run(bin, dir, url, fmt, s, &["--extractor-args", YTDLP_IOS], merge_mp4, ytdlp_name, cookies, cancel, progress) {
                     Err(e2) if e2.to_string() == "cancelled" => Err(e2),
                     Err(_) if !cancel.load(Ordering::SeqCst) => {
                         // yt-dlp found no formats either: download the HLS manifest the
@@ -350,7 +373,7 @@ fn ytdlp_download(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, job: &
                             Ok(manifest) => {
                                 let fmt = if job.format == "single" { "bv*+ba/b".to_string() } else { fmt.to_string() };
                                 let name = ytdlp_name.map(str::to_string).unwrap_or_else(|| format!("{} [{}]", sanitize(&job.video.title).trim_end_matches('.').replace('%', "%%"), job.video.id));
-                                ytdlp_run(bin, dir, &manifest, &fmt, s, &[], Some(&name), cookies, cancel, progress)
+                                ytdlp_run(bin, dir, &manifest, &fmt, s, &[], merge_mp4, Some(&name), cookies, cancel, progress)
                                     .map_err(|e3| if e3.to_string() == "cancelled" { e3 } else { e })
                             }
                             Err(_) => Err(e),
@@ -377,10 +400,13 @@ pub fn retry_with_ios(err: &str) -> bool {
 /// `name`: the file name without extension, when the URL isn't a YouTube page
 /// (yt-dlp would otherwise name the file after the manifest).
 #[allow(clippy::too_many_arguments)]
-fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::Settings, extra: &[&str], name: Option<&str>, cookies: Option<&std::path::Path>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
+fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::Settings, extra: &[&str], merge_mp4: bool, name: Option<&str>, cookies: Option<&std::path::Path>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
     {
         let mut cmd = Command::new(bin);
         cmd.args(extra);
+        if merge_mp4 {
+            cmd.args(["--merge-output-format", "mp4"]);
+        }
         if let Some(c) = cookies {
             cmd.arg("--cookies").arg(c);
         }
@@ -841,6 +867,7 @@ fn repaint_while(flag: &'static AtomicBool, cx: &mut App) {
     .detach();
 }
 
+#[cfg(test)]
 fn download_github_asset((repo, release, name): (&str, &str, &str), dest: &std::path::Path) -> anyhow::Result<()> {
     download_github_asset_progress((repo, release, name), dest, None)
 }
@@ -1054,19 +1081,52 @@ mod kids_download_tests {
         let url = "https://www.youtube.com/watch?v=e_04ZrNroTo";
         let fmt = "bv*[height<=360]+ba/b[height<=360]/b";
         // the retry clients (iOS, and Android, the one still served these since late 2026)
-        let path = match super::ytdlp_run(&bin, &dir, url, fmt, &s, &["--extractor-args", super::YTDLP_IOS], None, None, &cancel, &|p, d| println!("{p:.2} {d}")) {
+        let path = match super::ytdlp_run(&bin, &dir, url, fmt, &s, &["--extractor-args", super::YTDLP_IOS], false, None, None, &cancel, &|p, d| println!("{p:.2} {d}")) {
             Ok(path) => path,
             Err(e) => {
                 println!("yt-dlp iOS/Android: {e}");
                 let manifest = crate::api::streams::ios_hls_manifest("e_04ZrNroTo").unwrap();
                 let name = format!("{} [e_04ZrNroTo]", super::sanitize("Kids: test / video?").replace('%', "%%"));
-                super::ytdlp_run(&bin, &dir, &manifest, fmt, &s, &[], Some(&name), None, &cancel, &|p, d| println!("{p:.2} {d}")).unwrap()
+                super::ytdlp_run(&bin, &dir, &manifest, fmt, &s, &[], false, Some(&name), None, &cancel, &|p, d| println!("{p:.2} {d}")).unwrap()
             }
         };
         println!("{path}");
         assert!(path.contains("e_04ZrNroTo"));
         assert!(std::fs::metadata(&path).unwrap().len() > 1_000_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    #[test]
+    fn the_mp4_choice_prefers_h264_and_aac() {
+        let f = super::ytdlp_format("mp4");
+        assert!(f.starts_with("bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]"));
+        // the muxed fallback is an MP4 too, so the option never returns WebM
+        assert!(f.ends_with("/b[height<=1080][ext=mp4]"), "{f}");
+    }
+
+    #[test]
+    fn the_smaller_mp4_choices_keep_the_codecs_and_the_container() {
+        let f = super::ytdlp_format("mp4-720");
+        assert!(f.starts_with("bv*[height<=720][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]"), "{f}");
+        assert!(f.ends_with("/b[height<=720][ext=mp4]"), "{f}");
+    }
+
+    #[test]
+    fn every_quality_choice_is_capped_at_the_height_in_its_name() {
+        for (id, height) in [("1080", 1080), ("mp4", 1080), ("mp4-720", 720), ("mp4-480", 480), ("mp4-360", 360), ("720", 720), ("480", 480)] {
+            let f = super::ytdlp_format(id);
+            assert!(f.contains(&format!("height<={height}")), "{id}: {f}");
+        }
+    }
+
+    #[test]
+    fn the_quality_choices_keep_their_selectors() {
+        assert_eq!(super::ytdlp_format("best"), "bv*+ba/b");
+        assert_eq!(super::ytdlp_format("720"), "bv*[height<=720]+ba/b[height<=720]/b");
+        assert_eq!(super::ytdlp_format("audio"), "bestaudio[ext=m4a]/bestaudio");
     }
 }
 

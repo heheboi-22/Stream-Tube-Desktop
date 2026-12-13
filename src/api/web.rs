@@ -61,14 +61,27 @@ fn has_login(c: &BTreeMap<String, String>) -> bool {
     (c.contains_key("SAPISID") || c.contains_key("__Secure-3PAPISID")) && (c.contains_key("SID") || c.contains_key("__Secure-3PSID"))
 }
 
+/// Whether a browser sign-in is stored (even if temporarily masked by Incognito).
+pub fn has_stored_session() -> bool {
+    session().lock().is_some()
+}
+
+/// The stored browser session's account name (even if temporarily masked by Incognito).
+pub fn stored_account_name() -> Option<String> {
+    session().lock().as_ref().and_then(|s| s.account.clone())
+}
+
 /// Whether the browser sign-in is connected.
 pub fn connected() -> bool {
-    session().lock().is_some()
+    !crate::incognito::active() && has_stored_session()
 }
 
 /// The account name the browser session belongs to.
 pub fn account_name() -> Option<String> {
-    session().lock().as_ref().and_then(|s| s.account.clone())
+    if crate::incognito::active() {
+        return None;
+    }
+    stored_account_name()
 }
 
 pub fn disconnect() {
@@ -95,6 +108,9 @@ fn connect(cookies: BTreeMap<String, String>, page_id: Option<String>) -> Result
 /// yt-dlp, in the private profile folder under a name of its own. The caller
 /// deletes it when yt-dlp is done. None when the browser sign-in isn't connected.
 pub fn write_cookies_file() -> Option<PathBuf> {
+    if crate::incognito::active() {
+        return None;
+    }
     use std::sync::atomic::AtomicU64;
     static N: AtomicU64 = AtomicU64::new(0);
     let text = {
@@ -163,6 +179,9 @@ fn sapisid_auth(session: &Session) -> Option<String> {
 
 /// A call to the YouTube website's API as the signed-in user.
 pub(crate) fn session_identity() -> Option<Arc<()>> {
+    if crate::incognito::active() {
+        return None;
+    }
     session().lock().as_ref().map(|connected| connected.identity.clone())
 }
 
@@ -171,6 +190,9 @@ pub(crate) fn is_current_session(identity: &Arc<()>) -> bool {
 }
 
 pub(crate) fn web_call_for_session(identity: &Arc<()>, endpoint: &str, body: Value) -> Result<Value> {
+    if crate::incognito::active() {
+        return Err(anyhow!("browser sign-in not connected"));
+    }
     let connected = session().lock().clone().filter(|connected| Arc::ptr_eq(&connected.identity, identity))
         .ok_or_else(|| anyhow!("browser session changed"))?;
     web_call_with_session(&connected, endpoint, body)
@@ -231,6 +253,9 @@ fn fetch_account_name(session: &Session) -> Result<String> {
 }
 
 fn active_session() -> Option<Arc<Session>> {
+    if crate::incognito::active() {
+        return None;
+    }
     session().lock().clone()
 }
 
@@ -252,6 +277,9 @@ impl HistorySession {
     }
 
     pub(super) fn if_current<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        if crate::incognito::active() {
+            return None;
+        }
         let active = session().lock();
         active.as_ref().filter(|s| Arc::ptr_eq(s, &self.0)).map(|_| f())
     }
@@ -290,10 +318,78 @@ pub fn browse_continue(token: &str) -> Result<crate::api::types::Page> {
 
 // ───────────── sign-in through a browser ─────────────
 
-/// Chromium-based browsers the sign-in can use, most likely first.
+/// Identifies a supported Chromium-based browser from an executable path.
+#[cfg(any(windows, test))]
+fn known_chromium_browser(path: &std::path::Path) -> Option<&'static str> {
+    let full = path.to_string_lossy().to_ascii_lowercase();
+    let file = full.rsplit(['/', '\\']).next()?;
+    match file {
+        "brave.exe" | "brave-browser" | "brave" => Some("Brave"),
+        "msedge.exe" | "microsoft-edge" | "microsoft-edge-stable" => Some("Microsoft Edge"),
+        "vivaldi.exe" | "vivaldi" | "vivaldi-stable" => Some("Vivaldi"),
+        "chromium.exe" | "chromium" | "chromium-browser" => Some("Chromium"),
+        "chrome.exe" if full.contains("chromium") => Some("Chromium"),
+        "chrome.exe" | "google-chrome" | "google-chrome-stable" => Some("Google Chrome"),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_id_to_browser(desktop_id: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let id = desktop_id.trim().to_ascii_lowercase();
+    if id.contains("brave") {
+        Some(("Brave", &["brave-browser", "brave"]))
+    } else if id.contains("google-chrome") || id.contains("com.google.chrome") {
+        Some(("Google Chrome", &["google-chrome", "google-chrome-stable"]))
+    } else if id.contains("chromium") {
+        Some(("Chromium", &["chromium", "chromium-browser"]))
+    } else if id.contains("edge") {
+        Some(("Microsoft Edge", &["microsoft-edge", "microsoft-edge-stable"]))
+    } else if id.contains("vivaldi") {
+        Some(("Vivaldi", &["vivaldi", "vivaldi-stable"]))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn default_browser_exe() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_EXECUTABLE, AssocQueryStringW};
+    use windows::core::{PCWSTR, PWSTR, w};
+    let mut len: u32 = 0;
+    // SAFETY: standard Win32 two-call buffer query for the default `https` handler.
+    let hr = unsafe { AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, w!("https"), PCWSTR::null(), None, &mut len) };
+    if hr.is_err() || len <= 1 || len > 32_768 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    let hr = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_EXECUTABLE,
+            w!("https"),
+            PCWSTR::null(),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    if hr.is_err() {
+        return None;
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = PathBuf::from(String::from_utf16_lossy(&buf[..nul]));
+    path.is_file().then_some(path)
+}
+
+/// Chromium-based browsers the sign-in can use, preferring the system default when supported.
 fn find_browser() -> Option<(String, PathBuf)> {
     #[cfg(windows)]
     {
+        if let Some(exe) = default_browser_exe()
+            && let Some(name) = known_chromium_browser(&exe)
+        {
+            return Some((name.to_string(), exe));
+        }
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
         let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -305,12 +401,30 @@ fn find_browser() -> Option<(String, PathBuf)> {
             ("Microsoft Edge", format!(r"{pf}\Microsoft\Edge\Application\msedge.exe")),
             ("Brave", format!(r"{pf}\BraveSoftware\Brave-Browser\Application\brave.exe")),
             ("Brave", format!(r"{local}\BraveSoftware\Brave-Browser\Application\brave.exe")),
+            ("Vivaldi", format!(r"{local}\Vivaldi\Application\vivaldi.exe")),
+            ("Vivaldi", format!(r"{pf}\Vivaldi\Application\vivaldi.exe")),
             ("Chromium", format!(r"{local}\Chromium\Application\chrome.exe")),
         ];
         candidates.into_iter().map(|(n, p)| (n.to_string(), PathBuf::from(p))).find(|(_, p)| p.is_file())
     }
     #[cfg(not(windows))]
     {
+        let path = std::env::var_os("PATH")?;
+        let find_in_path = |bin: &str| {
+            std::env::split_paths(&path).map(|dir| dir.join(bin)).find(|p| p.is_file())
+        };
+        #[cfg(target_os = "linux")]
+        if let Ok(out) = std::process::Command::new("xdg-settings").args(["get", "default-web-browser"]).output() {
+            if out.status.success() {
+                if let Some((name, bins)) = desktop_id_to_browser(&String::from_utf8_lossy(&out.stdout)) {
+                    for bin in bins {
+                        if let Some(p) = find_in_path(bin) {
+                            return Some((name.to_string(), p));
+                        }
+                    }
+                }
+            }
+        }
         let names = [
             ("Google Chrome", "google-chrome"),
             ("Google Chrome", "google-chrome-stable"),
@@ -321,14 +435,11 @@ fn find_browser() -> Option<(String, PathBuf)> {
             ("Microsoft Edge", "microsoft-edge"),
             ("Microsoft Edge", "microsoft-edge-stable"),
             ("Vivaldi", "vivaldi"),
+            ("Vivaldi", "vivaldi-stable"),
         ];
-        let path = std::env::var_os("PATH")?;
         for (n, bin) in names {
-            for dir in std::env::split_paths(&path) {
-                let p = dir.join(bin);
-                if p.is_file() {
-                    return Some((n.to_string(), p));
-                }
+            if let Some(p) = find_in_path(bin) {
+                return Some((n.to_string(), p));
             }
         }
         None
@@ -519,7 +630,7 @@ fn youtube_cookies(list: &[Value]) -> BTreeMap<String, String> {
 /// the selected channel over the private DevTools pipes.
 pub fn browser_sign_in(cancel: Arc<AtomicBool>, ready: Arc<AtomicBool>, confirmed: Arc<AtomicBool>) -> Result<String> {
     let (_, exe) = find_browser().ok_or_else(|| {
-        anyhow!("No supported browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium, or import a cookies.txt file instead.")
+        anyhow!("No supported browser found. Install Google Chrome, Microsoft Edge, Brave, Vivaldi or Chromium, or import a cookies.txt file instead.")
     })?;
     // the profile folder older versions used
     let _ = std::fs::remove_dir_all(crate::store::data_dir().join("signin-browser"));
@@ -559,27 +670,69 @@ fn sign_in_command(exe: &std::path::Path, profile: &std::path::Path) -> std::pro
     cmd
 }
 
+fn profile_in_use(profile: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = profile.join("lockfile");
+        if !lock.exists() {
+            return false;
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock)
+            .is_err()
+    }
+    #[cfg(unix)]
+    {
+        profile.join("SingletonLock").symlink_metadata().is_ok()
+    }
+}
+
 /// Step one: a plain browser window, with nothing attached to it, for the user to
 /// sign in. Returns once they have signed in and chose the channel (or closed the
 /// window after signing in); the window is closed so the browser saves its cookies.
 fn sign_in_window(exe: &std::path::Path, profile: &std::path::Path, cancel: &AtomicBool, ready: &AtomicBool, confirmed: &AtomicBool) -> Result<()> {
     let mut child = sign_in_command(exe, profile).args(["--new-window", SIGN_IN_URL]).spawn().context("couldn't start the browser")?;
     let started = Instant::now();
+    let mut detached = false;
     let result = loop {
         std::thread::sleep(Duration::from_millis(1000));
         if cancel.load(Ordering::Relaxed) {
             break Err(anyhow!("cancelled"));
         }
         let signed_in = profile_has_login(profile);
-        if signed_in {
+        // On Windows, Chromium locks Default/Network/Cookies exclusively while running (#348),
+        // so fall back to detecting that the empty sign-in profile has reached youtube.com.
+        if signed_in || profile_reached_youtube(profile) {
             ready.store(true, Ordering::Relaxed);
             if confirmed.load(Ordering::Relaxed) {
                 break Ok(());
             }
         }
-        if let Ok(Some(_)) = child.try_wait() {
-            // closing the window after signing in is as good as confirming
-            break if signed_in || profile_has_login(profile) {
+        if !detached {
+            if let Ok(Some(_)) = child.try_wait() {
+                // Some browsers (e.g. Edge with Startup Boost or wrapper launchers)
+                // hand off to a background process and exit the initial PID right
+                // after opening the window (#436).
+                if started.elapsed() < Duration::from_secs(6) {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if profile_in_use(profile) {
+                    detached = true;
+                    continue;
+                }
+                // closing the window after signing in is as good as confirming
+                break if signed_in || wait_for_profile_login(profile) {
+                    Ok(())
+                } else {
+                    Err(anyhow!("The browser was closed before sign-in finished."))
+                };
+            }
+        } else if !profile_in_use(profile) {
+            break if signed_in || wait_for_profile_login(profile) {
                 Ok(())
             } else {
                 Err(anyhow!("The browser was closed before sign-in finished."))
@@ -589,7 +742,15 @@ fn sign_in_window(exe: &std::path::Path, profile: &std::path::Path, cancel: &Ato
             break Err(anyhow!("Sign-in timed out."));
         }
     };
-    close_gracefully(&mut child);
+    if !detached {
+        close_gracefully(&mut child);
+        wait_for_profile_release(profile);
+    }
+    // youtube.com can open without a signed-in account, so check the real cookies once the
+    // browser has let go of them.
+    if result.is_ok() && !profile_in_use(profile) && !wait_for_profile_login(profile) {
+        return Err(anyhow!("YouTube opened without a signed-in account. Sign in to Google in the browser window, then try again."));
+    }
     result
 }
 
@@ -629,6 +790,61 @@ fn wait_for_browser_exit(child: &mut std::process::Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Waits briefly for Chromium's background/network subprocesses to release the profile
+/// lock after the main browser window closes, so cookies are flushed and readable.
+fn wait_for_profile_release(profile: &std::path::Path) {
+    for _ in 0..35 {
+        if !profile_in_use(profile) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Retries reading the cookie store briefly after browser exit while the Network Service
+/// finishes flushing and unlocking `Default/Network/Cookies`.
+fn wait_for_profile_login(profile: &std::path::Path) -> bool {
+    for i in 0..15 {
+        if profile_has_login(profile) {
+            return true;
+        }
+        if i + 1 < 15 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    false
+}
+
+/// Whether the temporary sign-in profile has landed on `https://www.youtube.com/`.
+///
+/// The browser starts on `accounts.google.com/ServiceLogin` in an empty profile and only
+/// navigates to `www.youtube.com` once sign-in redirects there. Unlike `Cookies`, these
+/// storage markers remain readable on Windows while the browser is open (#348).
+fn profile_reached_youtube(profile: &std::path::Path) -> bool {
+    if profile.join("Default/IndexedDB/https_www.youtube.com_0.indexeddb.leveldb").is_dir() {
+        return true;
+    }
+    let sw_dir = profile.join("Default/Service Worker/Database");
+    let Ok(entries) = std::fs::read_dir(sw_dir) else { return false };
+    const NEEDLE: &[u8] = b"https://www.youtube.com/";
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "LOCK" {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(entry.path())
+            && bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the profile's cookie store holds a signed-in YouTube session. Only the
@@ -701,6 +917,8 @@ fn read_signed_in_profile(exe: &std::path::Path, profile: &std::path::Path, canc
 
 #[cfg(test)]
 mod sign_in_cookie_tests {
+    use std::path::Path;
+
     #[test]
     fn needs_login_info_and_both_session_cookies() {
         let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -708,6 +926,58 @@ mod sign_in_cookie_tests {
         assert!(super::cookie_names_signed_in(&names(&["LOGIN_INFO", "__Secure-3PAPISID", "__Secure-3PSID"])));
         assert!(!super::cookie_names_signed_in(&names(&["SAPISID", "SID"])));
         assert!(!super::cookie_names_signed_in(&names(&["LOGIN_INFO", "PREF", "VISITOR_INFO1_LIVE"])));
+    }
+
+    #[test]
+    fn detects_youtube_navigation_in_profile_markers() {
+        let base = std::env::temp_dir().join(format!("st-yt-marker-{}-{:016x}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(!super::profile_reached_youtube(&base));
+
+        // Service Worker database referencing YouTube
+        let sw = base.join("Default/Service Worker/Database");
+        std::fs::create_dir_all(&sw).unwrap();
+        std::fs::write(sw.join("000003.log"), b"origin: https://accounts.google.com/").unwrap();
+        assert!(!super::profile_reached_youtube(&base));
+        std::fs::write(sw.join("000004.log"), b"scope: https://www.youtube.com/sw.js").unwrap();
+        assert!(super::profile_reached_youtube(&base));
+        let _ = std::fs::remove_dir_all(&sw);
+        assert!(!super::profile_reached_youtube(&base));
+
+        // IndexedDB directory for www.youtube.com
+        std::fs::create_dir_all(base.join("Default/IndexedDB/https_www.youtube.com_0.indexeddb.leveldb")).unwrap();
+        assert!(super::profile_reached_youtube(&base));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reads_signed_in_cookie_names_from_temp_profile() {
+        let base = std::env::temp_dir().join(format!("st-cookies-{}-{:016x}", std::process::id(), rand::random::<u64>()));
+        let net = base.join("Default/Network");
+        std::fs::create_dir_all(&net).unwrap();
+        let db = rusqlite::Connection::open(net.join("Cookies")).unwrap();
+        db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT)", []).unwrap();
+        db.execute("INSERT INTO cookies VALUES ('.youtube.com', 'PREF')", []).unwrap();
+        assert!(!super::profile_has_login(&base));
+        db.execute("INSERT INTO cookies VALUES ('.youtube.com', 'LOGIN_INFO')", []).unwrap();
+        db.execute("INSERT INTO cookies VALUES ('.youtube.com', '__Secure-3PAPISID')", []).unwrap();
+        db.execute("INSERT INTO cookies VALUES ('.youtube.com', '__Secure-3PSID')", []).unwrap();
+        drop(db);
+        assert!(super::profile_has_login(&base));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn identifies_supported_chromium_browsers_only() {
+        assert_eq!(super::known_chromium_browser(Path::new(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe")), Some("Brave"));
+        assert_eq!(super::known_chromium_browser(Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")), Some("Google Chrome"));
+        assert_eq!(super::known_chromium_browser(Path::new(r"C:\Users\me\AppData\Local\Chromium\Application\chrome.exe")), Some("Chromium"));
+        assert_eq!(super::known_chromium_browser(Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")), Some("Microsoft Edge"));
+        assert_eq!(super::known_chromium_browser(Path::new(r"C:\Users\me\AppData\Local\Vivaldi\Application\vivaldi.exe")), Some("Vivaldi"));
+        assert_eq!(super::known_chromium_browser(Path::new(r"C:\Program Files\Mozilla Firefox\firefox.exe")), None);
+        assert_eq!(super::desktop_id_to_browser("brave-browser.desktop").map(|(n, _)| n), Some("Brave"));
+        assert_eq!(super::desktop_id_to_browser("firefox.desktop"), None);
     }
 }
 

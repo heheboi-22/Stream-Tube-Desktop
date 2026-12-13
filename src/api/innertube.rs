@@ -45,6 +45,21 @@ pub fn collect_items(v: &Value) -> Page {
 pub(super) fn collect_items_with_video_nodes(v: &Value, mut node: impl FnMut(&VideoItem, &Value)) -> Page {
     let mut page = Page::default();
     walk_items(v, &mut page, &mut node);
+    for item in &mut page.items {
+        match item {
+            Item::Video(v) => {
+                crate::api::json::one_line(&mut v.title);
+                crate::api::json::one_line(&mut v.channel_name);
+            }
+            Item::Channel(c) => crate::api::json::one_line(&mut c.name),
+            Item::Playlist(p) => {
+                crate::api::json::one_line(&mut p.title);
+                if let Some(name) = p.channel_name.as_mut() {
+                    crate::api::json::one_line(name);
+                }
+            }
+        }
+    }
     page
 }
 
@@ -231,6 +246,7 @@ pub(crate) fn parse_tile(t: &Value) -> Option<VideoItem> {
         published_text: published,
         is_live,
         playlist_id: show_playlist,
+        is_members_only: crate::api::json::is_members_only(t),
         ..Default::default()
     })
 }
@@ -294,6 +310,7 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
         is_short,
         is_upcoming,
         playlist_id: None,
+        is_members_only: crate::api::json::is_members_only(r),
     })
 }
 
@@ -461,6 +478,7 @@ fn parse_lockup(l: &Value) -> Option<Item> {
                 is_live,
                 is_upcoming,
                 is_short,
+                is_members_only: crate::api::json::is_members_only(l),
                 ..Default::default()
             }))
         }
@@ -829,6 +847,7 @@ pub fn channel(channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage
     let mut info = ChannelItem { id: channel_id.to_string(), ..Default::default() };
     if let Some(md) = r.pointer("/metadata/channelMetadataRenderer") {
         info.name = s(md, "/title").unwrap_or_default();
+        crate::api::json::one_line(&mut info.name);
         info.description = s(md, "/description");
         info.avatar = md.get("avatar").and_then(best_thumb);
         if let Some(ext) = s(md, "/externalId") {
@@ -1160,6 +1179,26 @@ fn description_links(attributed: &Value, text: &str) -> Vec<DescriptionLink> {
     links
 }
 
+/// The watch page's details, with an "Up next" column even when YouTube sends
+/// none: it does that for some videos, often past live streams with a chat
+/// replay (#350), and then the channel's latest uploads stand in, so autoplay
+/// still has a next video. (Recommendations use `watch_next`: they want only
+/// YouTube's own related videos.)
+pub fn watch_page(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo> {
+    let mut w = watch_next(video_id, playlist_id)?;
+    if w.related.is_empty() && !w.channel.id.is_empty() {
+        if let Ok(uploads) = channel(&w.channel.id, Some(crate::feed::VIDEOS_TAB)) {
+            w.related = uploads
+                .page
+                .items
+                .into_iter()
+                .filter(|item| matches!(item, Item::Video(v) if v.id != video_id))
+                .collect();
+        }
+    }
+    Ok(w)
+}
+
 pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo> {
     let mut body = json!({ "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true });
     if let Some(p) = playlist_id {
@@ -1344,6 +1383,8 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             w.title = title;
         }
     }
+    crate::api::json::one_line(&mut w.title);
+    crate::api::json::one_line(&mut w.channel.name);
     Ok(w)
 }
 
@@ -1474,11 +1515,37 @@ pub(crate) fn post_comment(account: &std::sync::Arc<()>, params: &str, text: &st
     Ok(())
 }
 
+/// Posts a reply. youtube.com's reply box sends its `createReplyParams` to
+/// `create_comment_reply`; params from an older reply box, which carried
+/// `createCommentParams`, still go to `create_comment`.
+pub(crate) fn post_reply(account: &std::sync::Arc<()>, params: &str, text: &str) -> Result<()> {
+    let text = text.trim();
+    anyhow::ensure!(!text.is_empty(), "Enter a comment first");
+    let response = super::web::web_call_for_session(
+        account, "comment/create_comment_reply", json!({ "createReplyParams": params, "commentText": text }),
+    );
+    match response {
+        Ok(r) if r.get("error").is_none() => Ok(()),
+        _ => post_comment(account, params, text),
+    }
+}
+
 pub(crate) fn react_to_comment(account: &std::sync::Arc<()>, actions: &[String]) -> Result<()> {
     anyhow::ensure!(!actions.is_empty(), "This comment has no reaction command");
     let response = super::web::web_call_for_session(account, "comment/perform_comment_action", json!({ "actions": actions }))?;
     anyhow::ensure!(response.get("error").is_none(), "YouTube refused the reaction");
     Ok(())
+}
+
+/// What a comment's reply box posts with: the reply button's `createReplyParams` (the
+/// Reply button never showed while only `createCommentParams` was looked for).
+fn reply_params(node: &Value) -> Option<String> {
+    find(node, "createCommentReplyEndpoint")
+        .and_then(|e| e.get("createReplyParams"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| create_comment_params(node))
 }
 
 fn create_comment_params(node: &Value) -> Option<String> {
@@ -1571,7 +1638,7 @@ fn parse_comments(r: &Value) -> CommentPage {
                 let actions = CommentActions {
                     like: reaction_actions(surface.and_then(|s| s.get("likeCommand"))),
                     unlike: reaction_actions(surface.and_then(|s| s.get("unlikeCommand"))),
-                    reply: surface.and_then(|s| s.get("replyCommand")).and_then(create_comment_params),
+                    reply: surface.and_then(|s| s.get("replyCommand")).and_then(reply_params),
                     liked,
                     unliked_count: s(&toolbar, "/likeCountNotliked").unwrap_or_default().trim().to_string(),
                     liked_count: s(&toolbar, "/likeCountLiked").unwrap_or_default().trim().to_string(),
@@ -1679,6 +1746,11 @@ mod tests {
         assert_eq!(comment.actions.unlike, ["unlike"]);
         assert_eq!(comment.actions.reply.as_deref(), Some("reply"));
         assert!(page.account.is_none());
+        // youtube.com's reply dialog: its button creates a reply, not a comment
+        let dialog = json!({ "innertubeCommand": { "createCommentReplyDialogEndpoint": { "dialog": { "commentReplyDialogRenderer": {
+            "replyButton": { "buttonRenderer": { "serviceEndpoint": { "createCommentReplyEndpoint": { "createReplyParams": "reply-params" } } } }
+        } } } } });
+        assert_eq!(reply_params(&dialog).as_deref(), Some("reply-params"));
     }
 
     fn lockup(id: &str, title: &str) -> Value {
@@ -1784,6 +1856,28 @@ mod tests {
     }
 
     #[test]
+    fn members_only_badge_in_any_language() {
+        // web lockup (channel Videos tab / playlists), label in the account's language
+        let lockup = json!({ "lockupViewModel": {
+            "contentId": "abc", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": { "lockupMetadataViewModel": { "title": { "content": "T" },
+                "metadata": { "contentMetadataViewModel": { "metadataRows": [
+                    { "badges": [{ "badgeViewModel": { "badgeText": "Endast medlemmar", "badgeStyle": "BADGE_MEMBERS_ONLY", "iconName": "SPONSORSHIP_STAR" } }] }
+                ] } } } } } });
+        // TV tile (signed-in feeds, playlists)
+        let tile = json!({ "tileRenderer": {
+            "contentId": "def", "contentType": "TILE_CONTENT_TYPE_VIDEO",
+            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "T" }, "lines": [
+                { "lineRenderer": { "items": [{ "lineItemRenderer": { "badge": { "metadataBadgeRenderer": {
+                    "style": "BADGE_STYLE_TYPE_MEMBERS_ONLY", "label": "Endast medlemmar", "icon": { "iconType": "SPONSORSHIP_STAR" } } } } }] } }
+            ] } } } });
+        let plain = json!({ "videoRenderer": { "videoId": "ghi", "title": { "simpleText": "T" } } });
+        let items = collect_items(&json!({ "contents": [lockup, tile, plain] })).items;
+        let flags: Vec<_> = items.iter().filter_map(|i| i.as_video()).map(|v| (v.id.as_str(), v.is_members_only)).collect();
+        assert_eq!(flags, [("abc", true), ("def", true), ("ghi", false)]);
+    }
+
+    #[test]
     #[ignore]
     fn live_search() {
         let mut page = search("rust programming", &SearchFilter::default()).unwrap();
@@ -1801,6 +1895,17 @@ mod tests {
                 page = search_continue(page.continuation.as_deref().unwrap()).unwrap();
             }
         }
+    }
+
+    /// A past live stream YouTube sends no "Up next" for (#350): the channel's
+    /// uploads stand in.
+    #[test]
+    #[ignore]
+    fn live_watch_without_related() {
+        let w = watch_page("1dMuR5g0rlI", None).unwrap();
+        println!("{} related", w.related.len());
+        assert!(!w.related.is_empty());
+        assert!(w.related.iter().all(|i| !matches!(i, Item::Video(v) if v.id == "1dMuR5g0rlI")));
     }
 
     #[test]
@@ -2167,3 +2272,4 @@ mod channel_tab_tests {
         }
     }
 }
+

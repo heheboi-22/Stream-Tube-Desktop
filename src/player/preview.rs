@@ -264,7 +264,11 @@ impl Preview {
             let (v, _) = streams::pick_formats(info, 360, &codec, None);
             match v {
                 Some(v) => streams::mpv_source(Some(v), None, info.length_secs),
-                None => info.muxed.first().map(|m| m.url.clone()),
+                // bounded ranges through the local proxy, like the main player (#319)
+                None => info
+                    .muxed
+                    .first()
+                    .map(|m| crate::player::proxy::local_url(&m.url, m.content_length, &m.mime)),
             }
         };
         let Some(src) = src else { return };

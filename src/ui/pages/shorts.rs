@@ -7,9 +7,10 @@ use crate::player::controller::{Player, PlayerEvent, player};
 use crate::store;
 use crate::ui::app::{Route, UiState, navigate};
 use crate::ui::*;
-use crate::ui::pages::watch::{reply_count_label, reply_parents, thread_branch};
+use crate::ui::pages::watch::{CommentDraft, reply_count_label, reply_parents, thread_branch};
 use crate::ui::widgets::{Load, comment_body, has_text_selection, selectable_text};
-use std::collections::HashMap;
+use gpui_kit::component::input::{Input, InputState};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const SLIDE_DURATION: Duration = Duration::from_millis(280);
@@ -39,11 +40,16 @@ pub struct ShortsPage {
     /// title / channel / comments token per Short (the feed only carries ids)
     meta: HashMap<String, WatchInfo>,
     show_comments: bool,
+    /// the like or dislike just clicked and a click count, for its animation
+    rating_pop: (i8, u64),
     comments: Option<Load<CommentPage>>,
     comments_for: String,
     comments_more: bool,
     /// opened reply threads, by comment id
     replies: HashMap<String, Load<(Vec<Comment>, Option<String>)>>,
+    /// a comment or reply being written, and the comments whose like is being sent
+    comment_draft: Option<CommentDraft>,
+    sending_reactions: HashSet<String>,
     /// where the comments panel was drawn: the wheel scrolls comments there, not Shorts
     comments_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     _sub: Subscription,
@@ -92,10 +98,13 @@ impl ShortsPage {
             reel_feed: false,
             meta: HashMap::new(),
             show_comments: false,
+            rating_pop: (0, 0),
             comments: None,
             comments_for: String::new(),
             comments_more: false,
             replies: HashMap::new(),
+            comment_draft: None,
+            sending_reactions: HashSet::new(),
             comments_bounds: Default::default(),
             _sub: sub,
         };
@@ -122,7 +131,11 @@ impl ShortsPage {
             let res = blocking(move || {
                 // YouTube's own Shorts sequence: follow on from the opened/playing Short when present,
                 // otherwise the account's recommendations or the last Short watched
-                let seed = initial_id.or_else(|| crate::store::history_list("", 60).into_iter().find(|h| h.video.is_short).map(|h| h.video.id));
+                let seed = initial_id.or_else(|| {
+                    (!crate::incognito::active())
+                        .then(|| crate::store::history_list("", 60).into_iter().find(|h| h.video.is_short).map(|h| h.video.id))
+                        .flatten()
+                });
                 let seeded = seed.as_deref().and_then(|s| innertube::shorts_feed(None, Some(s)).ok());
                 let feed = seeded.filter(|(i, _)| !i.is_empty()).or_else(|| innertube::shorts_feed(None, None).ok());
                 if let Some((items, cont)) = feed {
@@ -131,7 +144,11 @@ impl ShortsPage {
                     }
                 }
                 // fallback: subscription shorts, then a shorts search
-                let (feed, _) = crate::feed::cached_feed(None);
+                let (feed, _) = if crate::incognito::active() {
+                    (Vec::new(), None)
+                } else {
+                    crate::feed::cached_feed(None)
+                };
                 let mut out: Vec<VideoItem> = feed.into_iter().filter(|v| v.is_short).take(30).collect();
                 let f = SearchFilter { duration: 1, kind: 1, ..Default::default() };
                 let mut cont = None;
@@ -165,6 +182,18 @@ impl ShortsPage {
         })
         .detach();
         s
+    }
+
+    /// Shown again after another tab played its video in the shared player: play this
+    /// page's Short again instead of showing that video in the Shorts frame (#417).
+    pub fn resume(&mut self, cx: &mut Context<Self>) {
+        if self.initial_play {
+            return;
+        }
+        let Some(short) = self.list.get(self.idx) else { return };
+        if self.player.read(cx).video.as_ref().map(|v| v.id.as_str()) != Some(short.id.as_str()) {
+            self.play_current(cx);
+        }
     }
 
     fn play_current(&mut self, cx: &mut Context<Self>) {
@@ -274,6 +303,8 @@ impl ShortsPage {
                             if v.channel_avatar.is_none() {
                                 v.channel_avatar = w.channel.avatar.clone();
                             }
+                            // it went into the history before its title was known
+                            store::history_fill_details(v);
                         }
                         t.meta.insert(id.clone(), w);
                         let current = t.list.get(t.idx).map(|v| v.id == id).unwrap_or(false);
@@ -303,6 +334,7 @@ impl ShortsPage {
         }
         self.comments_for = id.clone();
         self.replies.clear();
+        self.comment_draft = None;
         let token = self.meta.get(&id).and_then(|w| w.comments_token.clone());
         let Some(token) = token else {
             // still waiting for the watch info, or comments are off
@@ -313,7 +345,9 @@ impl ShortsPage {
         };
         self.comments = Some(Load::Loading);
         cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::comments(&token)).await;
+            // through the signed-in session when there is one: its comments carry the
+            // reply and like commands
+            let res = blocking(move || innertube::account_comments(&token)).await;
             let _ = this.update(cx, |t, cx| {
                 if t.comments_for == id {
                     let sort = t.meta.get(&id).map(|w| w.comments_sort.clone()).unwrap_or_default();
@@ -344,7 +378,7 @@ impl ShortsPage {
         }
         let id = self.comments_for.clone();
         cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::comments(&token)).await;
+            let res = blocking(move || innertube::account_comments(&token)).await;
             let _ = this.update(cx, |t, cx| {
                 t.comments_more = false;
                 if t.comments_for != id {
@@ -383,7 +417,7 @@ impl ShortsPage {
             self.replies.insert(comment_id.clone(), Load::Loading);
         }
         cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::comments(&token)).await;
+            let res = blocking(move || innertube::account_comments(&token)).await;
             let _ = this.update(cx, |t, cx| {
                 // closed while loading: leave it closed
                 if !t.replies.contains_key(&comment_id) {
@@ -407,6 +441,150 @@ impl ShortsPage {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The signed-in session the open comments were loaded with, while it is still current.
+    fn comment_account(&self) -> Option<Arc<()>> {
+        self.comments.as_ref()?.ready()?.account.as_ref().filter(|account| crate::api::web::is_current_session(account)).cloned()
+    }
+
+    fn compose_comment(&mut self, parent: Option<String>, params: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(account) = self.comment_account() else { return };
+        if self.comment_draft.as_ref().is_some_and(|draft| draft.sending) {
+            return;
+        }
+        let hint = t(if parent.is_some() { "Write a reply" } else { "Write a comment" });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.comment_draft = Some(CommentDraft { parent, params, account, input, sending: false });
+        cx.notify();
+    }
+
+    fn submit_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.comment_draft.as_mut().filter(|draft| !draft.sending) else { return };
+        if !crate::api::web::is_current_session(&draft.account) {
+            return;
+        }
+        let text = draft.input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        let (account, parent, params) = (draft.account.clone(), draft.parent.clone(), draft.params.clone());
+        draft.sending = true;
+        cx.notify();
+        let short = self.comments_for.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = parent.is_some();
+            let result = blocking(move || {
+                if reply { innertube::post_reply(&account, &params, &text) } else { innertube::post_comment(&account, &params, &text) }
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.comment_draft = None;
+                        if this.comments_for == short {
+                            let page = this.comments.as_ref().and_then(Load::ready);
+                            match &parent {
+                                // reopen the thread so the new reply shows
+                                Some(id) => {
+                                    let token = page.and_then(|p| p.comments.iter().find(|c| &c.id == id)).and_then(|c| c.replies_token.clone());
+                                    if let Some(token) = token {
+                                        this.replies.remove(id);
+                                        this.load_replies(id.clone(), token, cx);
+                                    }
+                                }
+                                // a new comment is first among the newest
+                                None => {
+                                    let token = page.and_then(|p| p.sort_new_token.clone()).or_else(|| this.meta.get(&short).and_then(|w| w.comments_token.clone()));
+                                    if let Some(token) = token {
+                                        this.replies.clear();
+                                        this.load_comment_page(token, false, cx);
+                                    }
+                                }
+                            }
+                        }
+                        toast(cx, t(if parent.is_some() { "Reply posted" } else { "Comment posted" }));
+                    }
+                    Err(_) => {
+                        if let Some(draft) = this.comment_draft.as_mut() {
+                            draft.sending = false;
+                        }
+                        toast(cx, t("Couldn't post the comment"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The box for writing a comment (`parent` None) or a reply to `parent`, while one is open.
+    fn comment_editor(&self, parent: Option<&str>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let draft = self.comment_draft.as_ref().filter(|draft| draft.parent.as_deref() == parent)?;
+        if !crate::api::web::is_current_session(&draft.account) {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(Input::new(&draft.input).disabled(draft.sending))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(pill("sh-comment-cancel", None, "Cancel", cx).when(!draft.sending, |button| {
+                            button.on_click(cx.listener(|this, _, _, cx| {
+                                this.comment_draft = None;
+                                cx.notify();
+                            }))
+                        }))
+                        .child(
+                            pill("sh-comment-submit", Some("send"), if draft.sending { "Sending…" } else if parent.is_some() { "Reply" } else { "Post comment" }, cx)
+                                .when(!draft.sending, |button| button.on_click(cx.listener(|this, _, _, cx| this.submit_comment(cx)))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn toggle_comment_like(&mut self, comment: Comment, cx: &mut Context<Self>) {
+        let Some(account) = self.comment_account() else { return };
+        let id = comment.id;
+        let liked = !comment.actions.liked;
+        let actions = if liked { comment.actions.like } else { comment.actions.unlike };
+        if actions.is_empty() || !self.sending_reactions.insert(id.clone()) {
+            return;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let connection = account.clone();
+            let result = blocking(move || innertube::react_to_comment(&connection, &actions)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.sending_reactions.remove(&id);
+                if result.is_ok() && crate::api::web::is_current_session(&account) {
+                    let update = |c: &mut Comment| {
+                        c.actions.liked = liked;
+                        c.likes = if liked { &c.actions.liked_count } else { &c.actions.unliked_count }.clone();
+                    };
+                    if let Some(Load::Ready(page)) = this.comments.as_mut() {
+                        page.comments.iter_mut().filter(|c| c.id == id).for_each(update);
+                    }
+                    for replies in this.replies.values_mut() {
+                        if let Load::Ready((list, _)) = replies {
+                            list.iter_mut().filter(|c| c.id == id).for_each(update);
+                        }
+                    }
+                } else if result.is_err() {
+                    toast(cx, t("Couldn't update the reaction"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// A reply and, hanging under it, the replies that answer it.
@@ -484,10 +662,48 @@ impl ShortsPage {
                             .gap_3()
                             .text_xs()
                             .text_color(p.text2)
-                            .child(div().flex().items_center().gap_1().child(icon("thumbs-up").size_4().text_color(p.text2)).child(c.likes.clone()))
+                            .child({
+                                let can_react = self.comment_account().is_some()
+                                    && !self.sending_reactions.contains(&c.id)
+                                    && !(if c.actions.liked { &c.actions.unlike } else { &c.actions.like }).is_empty();
+                                let comment = c.clone();
+                                div()
+                                    .id(SharedString::from(format!("sh-comment-like-{}", c.id)))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .p_1()
+                                    .rounded_md()
+                                    .child(icon("thumbs-up").size_4().text_color(if c.actions.liked { p.link } else { p.text2 }))
+                                    .child(c.likes.clone())
+                                    .when(can_react, |button| {
+                                        button
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(p.hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_comment_like(comment.clone(), cx)))
+                                    })
+                            })
+                            .when_some(c.actions.reply.clone().filter(|_| self.comment_account().is_some()), |d, params| {
+                                let id = c.id.clone();
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("sh-comment-reply-{}", c.id)))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_full()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.hover))
+                                        .active(move |s| s.bg(p.pressed()))
+                                        .child(t("Reply"))
+                                        .on_click(cx.listener(move |this, _, window, cx| this.compose_comment(Some(id.clone()), params.clone(), window, cx))),
+                                )
+                            })
                             .when(c.hearted, |d| d.child(icon("heart").size_4().text_color(rgb(0xff0033))))
                             .children(toggle),
-                    ),
+                    )
+                    .children(self.comment_editor(Some(&c.id), cx)),
             )
             .into_any_element();
         let Some(r) = self.replies.get(&c.id) else { return el };
@@ -581,6 +797,31 @@ impl ShortsPage {
                 d.child(div().flex().gap_2().child(sort_chip("sh-cm-top", t("Top"), top_tok, cx)).child(sort_chip("sh-cm-new", t("Newest"), new_tok, cx)))
             });
         let mut body = div().id("sh-cm-list").flex_1().min_h_0().overflow_y_scroll().px_4().py_3().flex().flex_col().gap_4();
+        // like the watch page: write a comment, or what it takes to be able to
+        if let Some(page) = ready {
+            if let Some(editor) = self.comment_editor(None, cx) {
+                body = body.child(editor);
+            } else if let Some(params) = page.create_params.clone().filter(|_| self.comment_account().is_some()) {
+                body = body.child(
+                    div().flex().child(
+                        pill("sh-comment-compose", Some("message-square"), "Write a comment", cx)
+                            .on_click(cx.listener(move |this, _, window, cx| this.compose_comment(None, params.clone(), window, cx))),
+                    ),
+                );
+            } else if self.comment_account().is_none() && crate::api::web::connected() {
+                if let Some(token) = self.meta.get(&self.comments_for).and_then(|w| w.comments_token.clone()) {
+                    body = body.child(div().flex().child(
+                        pill("sh-comment-reload", Some("refresh-cw"), "Reload comments", cx)
+                            .on_click(cx.listener(move |this, _, _, cx| this.load_comment_page(token.clone(), false, cx))),
+                    ));
+                }
+            } else if !crate::api::web::connected() {
+                body = body.child(div().flex().child(
+                    pill("sh-comment-connect", Some("circle-user"), "Connect to post comments", cx)
+                        .on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
+                ));
+            }
+        }
         match &self.comments {
             None | Some(Load::Loading) => body = body.child(div().py_8().flex().justify_center().child(spinner(cx))),
             Some(Load::Error(e)) => body = body.child(div().text_sm().text_color(p.text2).child(t(e).to_string())),
@@ -714,7 +955,9 @@ impl Render for ShortsPage {
             let comments_w = if self.show_comments { px(380.) + rem } else { px(0.) };
             ui.content_width - video_w - comments_w - rem * 9.
         };
-        let below = side_space < rem * 8. && (ui.fullscreen || !yt_layout);
+        // a title column narrower than this wrapped a word or two per line and split
+        // hashtags mid-word, in either layout
+        let below = side_space < rem * 12.;
         let info_width = if yt_layout { px(250.) } else { side_space.min(px(250.)) };
         let compact_channel = below && !ui.fullscreen && !v.channel_name.is_empty();
         let caption_h = rem * if compact_channel { 4.5 } else { 3.5 };
@@ -810,8 +1053,22 @@ impl Render for ShortsPage {
         let cid = v.channel_id.clone();
         let watch_id = v.id.clone();
         let share_id = v.id.clone();
+        // like and dislike work like the watch page's: saved here, and on the
+        // YouTube account when signed in (#284)
+        let rating = store::rating(&v.id);
+        let pop = self.rating_pop;
         let action_on = |id: &'static str, ic: &'static str, label: String, active: bool, cx: &App| {
             let p = pal(cx);
+            // like / dislike: a solid thumb in the same grey circle, as on youtube.com
+            let thumb = match ic {
+                "thumbs-up" => Some(1),
+                "thumbs-down" => Some(-1),
+                _ => None,
+            };
+            let glyph = match thumb {
+                Some(value) => super::watch::rating_icon(value, rating, pop, p.text, px(24.)),
+                None => icon(ic).size_6().text_color(if active { p.accent } else { p.text }).into_any_element(),
+            };
             div()
                 .id(id)
                 .flex()
@@ -821,30 +1078,48 @@ impl Render for ShortsPage {
                 .cursor_pointer()
                 .child(
                     div()
+                        .id(SharedString::from(format!("{id}-circle")))
                         .flex()
                         .items_center()
                         .justify_center()
                         .size_12()
                         .rounded_full()
-                        .bg(if active { p.hover } else { p.chip })
+                        .bg(if active && thumb.is_none() { p.hover } else { p.chip })
                         .hover(move |s| s.bg(p.hover))
-                        .child(icon(ic).size_6().text_color(if active { p.accent } else { p.text })),
+                        .active(move |s| s.bg(p.pressed()))
+                        .child(glyph),
                 )
                 .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.text).child(label))
         };
         let action = |id: &'static str, ic: &'static str, label: String, cx: &App| action_on(id, ic, label, false, cx);
-        // like and dislike work like the watch page's: saved here, and on the
-        // YouTube account when signed in (#284)
-        let rating = store::rating(&v.id);
+        let page = cx.entity().downgrade();
         let rate = |r: i8| {
             let id = v.id.clone();
+            let page = page.clone();
             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                 let now = if store::rating(&id) == r { 0 } else { r };
                 super::watch::set_rating(&id, now, cx);
+                let _ = page.update(cx, |this, _| this.rating_pop = (now, this.rating_pop.1 + 1));
                 cx.refresh_windows();
             }
         };
-        let comments_panel = if self.show_comments { self.render_comments(h, cx) } else { div().into_any_element() };
+        let comments_panel = self.show_comments.then(|| self.render_comments(h, cx));
+        // beside the video when it fits; on a narrow window the panel opens over the
+        // page's right side instead (it pushed the video off the left edge and covered it)
+        let beside = ui.content_width >= w + px(380.) + rem * 10.;
+        let (panel_beside, panel_over) = match comments_panel {
+            Some(panel) if beside => (Some(panel), None),
+            other => (None, other),
+        };
+        let comments_bounds = self.comments_bounds.clone();
+        let tracked = move |panel: AnyElement| {
+            let b = comments_bounds.clone();
+            div()
+                .relative()
+                .flex_none()
+                .child(canvas(move |bounds, _, _| b.set(bounds), |_, _, _, _| {}).absolute().size_full())
+                .child(panel)
+        };
         let can_up = self.idx > 0;
         let can_down = self.idx + 1 < self.list.len();
         let st = store::settings_snapshot();
@@ -985,16 +1260,7 @@ impl Render for ShortsPage {
                         navigate(Route::Watch { id: watch_id.clone(), playlist: None, start: None }, window, cx)
                     })),
             )
-            .when(self.show_comments, |d| {
-                let b = self.comments_bounds.clone();
-                d.child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .child(canvas(move |bounds, _, _| b.set(bounds), |_, _, _, _| {}).absolute().size_full())
-                        .child(comments_panel),
-                )
-            })
+            .when_some(panel_beside, |d, panel| d.child(tracked(panel)))
             .child(
                 div()
                     .flex()
@@ -1004,6 +1270,10 @@ impl Render for ShortsPage {
                     .child(icon_button("sh-up", "arrow-up", cx).size_12().bg(p.chip).when(!can_up, |d| d.opacity(0.3)).on_click(cx.listener(|t, _, _, cx| t.step(-1, cx))))
                     .child(icon_button("sh-down", "arrow-down", cx).size_12().bg(p.chip).when(!can_down, |d| d.opacity(0.3)).on_click(cx.listener(|t, _, _, cx| t.step(1, cx)))),
             )
+            .when_some(panel_over, |d, panel| {
+                // deferred: the player is drawn over the page, and the panel goes over it
+                d.child(deferred(div().absolute().top_0().bottom_0().right(rem).flex().items_center().child(tracked(panel).shadow_2xl().rounded_xl())).with_priority(1))
+            })
             .into_any_element()
     }
 }

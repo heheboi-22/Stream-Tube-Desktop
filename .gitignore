@@ -15,3 +15,9 @@ Thumbs.db
 
 # built in CI from the Khronos Vulkan-Loader sources
 /third_party/vulkan/
+
+# Android build outputs and signing keys (stored in GitHub Secrets for CI)
+Android/StreamTube-Android/.gradle/
+Android/StreamTube-Android/**/build/
+Android/StreamTube-Android/local.properties
+Android/StreamTube-Android/keystore/
