@@ -940,7 +940,7 @@ unsafe fn run_gpu_render_loop(
             h: h as c_int,
             internal_format: 0,
         };
-        let mut flip_y: c_int = 1;
+        let mut flip_y: c_int = 0;
         let mut no_block: c_int = 0;
         let mut params = [
             mpv_render_param { kind: RP_OPENGL_FBO, data: (&mut fbo as *mut MpvOpenGlFbo).cast() },
