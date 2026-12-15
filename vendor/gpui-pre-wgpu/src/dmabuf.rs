@@ -165,7 +165,10 @@ fn import_dmabuf_texture(
             .tiling(if use_modifier {
                 vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
             } else {
-                vk::ImageTiling::LINEAR
+                // DRM_FORMAT_MOD_INVALID indicates driver-private implicit tiling
+                // (e.g. Mesa RadeonSI/AMD GEM BO metadata); OPTIMAL lets Vulkan
+                // query the kernel BO tiling instead of misreading tiled data as linear.
+                vk::ImageTiling::OPTIMAL
             })
             .usage(vk::ImageUsageFlags::SAMPLED)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)

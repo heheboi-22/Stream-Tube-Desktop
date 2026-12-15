@@ -45,22 +45,6 @@ jobs:
           cd "$BUILD_DIR"
           cargo build --release --locked
 
-      - name: Package tar.gz (fork)
-        id: pkg
-        run: |
-          set -euo pipefail
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          name="StreamTube-fork-${version}-linux-x86_64"
-          mkdir -p "dist/$name"
-          cp /opt/cargo-target/release/streamtube "dist/$name/"
-          strip "dist/$name/streamtube"
-          cp packaging/linux/streamtube-fork.desktop packaging/linux/install.sh "dist/$name/"
-          chmod +x "dist/$name/install.sh"
-          cp assets/logo.png "dist/$name/streamtube-fork.png"
-          cp LICENSE README.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
-
       - name: Build AppImage (fork)
         id: appimage
         run: |
@@ -94,7 +78,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: linux-fork-x86_64
-          path: |
-            ${{ steps.pkg.outputs.file }}
-            ${{ steps.appimage.outputs.file }}
+          path: ${{ steps.appimage.outputs.file }}
           if-no-files-found: error
