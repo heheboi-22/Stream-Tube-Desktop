@@ -50,6 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          mkdir -p dist
           out="dist/StreamTube-fork-${version}-x86_64.AppImage"
 
           app=AppDir-fork
@@ -59,6 +60,7 @@ jobs:
           cid=io.github.avaneesh_inamdar.StreamTube.Fork
           install -Dm644 packaging/linux/streamtube-fork.desktop "$app/usr/share/applications/$cid.desktop"
           install -Dm644 assets/logo.png "$app/usr/share/icons/hicolor/256x256/apps/streamtube-fork.png"
+          install -Dm644 assets/logo.png "$app/streamtube-fork.png"
           install -Dm644 assets/logo.svg "$app/usr/share/icons/hicolor/scalable/apps/streamtube-fork.svg"
           install -Dm644 LICENSE "$app/usr/share/doc/streamtube-fork/LICENSE"
           desktop-file-validate "$app/usr/share/applications/$cid.desktop" || true
