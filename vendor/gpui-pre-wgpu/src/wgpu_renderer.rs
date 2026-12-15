@@ -85,7 +85,13 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 struct SurfaceParams {
     bounds: PodBounds,
     content_mask: PodBounds,
+    corner_radii: [f32; 4],
+    uv_rect: [f32; 4],
+    opacity: f32,
+    _pad: [f32; 3],
 }
+
+const MAX_SURFACES_PER_FRAME: u64 = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -187,6 +193,10 @@ struct WgpuResources {
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
+    surface_params_buffer: wgpu::Buffer,
+    surface_params_stride: u64,
+    #[cfg(target_os = "linux")]
+    dmabuf_cache: crate::dmabuf::DmaBufTextureCache,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     path_globals_bind_group: wgpu::BindGroup,
@@ -610,7 +620,7 @@ impl WgpuRendererCore {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: NonZeroU64::new(
                             std::mem::size_of::<SurfaceParams>() as u64
                         ),
@@ -629,16 +639,6 @@ impl WgpuRendererCore {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -1361,6 +1361,16 @@ impl WgpuRendererCore {
             ],
         });
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        let uniform_align = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(1));
+        let surface_params_size = std::mem::size_of::<SurfaceParams>() as u64;
+        let surface_params_stride =
+            surface_params_size.div_ceil(uniform_align) * uniform_align;
+        let surface_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("surface_params_buffer"),
+            size: surface_params_stride * MAX_SURFACES_PER_FRAME,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Self {
             resources: WgpuResources {
@@ -1370,6 +1380,10 @@ impl WgpuRendererCore {
                 bind_group_layouts,
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
+                surface_params_buffer,
+                surface_params_stride,
+                #[cfg(target_os = "linux")]
+                dmabuf_cache: crate::dmabuf::DmaBufTextureCache::default(),
                 globals_buffer,
                 globals_bind_group,
                 path_globals_bind_group,
@@ -1522,6 +1536,8 @@ impl WgpuRendererCore {
                 )
             })?;
         self.prepare_texture_bind_groups(scene);
+        #[cfg(target_os = "linux")]
+        self.prepare_surfaces(scene);
 
         let mut encoder =
             self.resources()
@@ -1634,9 +1650,12 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(surfaces) => {
+                        #[cfg(target_os = "linux")]
+                        self.draw_surfaces(scene, surfaces, &mut pass);
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = surfaces;
+                    }
                 }
             }
         }
@@ -1645,7 +1664,77 @@ impl WgpuRendererCore {
             .resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
+        #[cfg(target_os = "linux")]
+        self.resources.dmabuf_cache.evict_stale();
         Ok(submission)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_surfaces(&mut self, scene: &Scene) {
+        let res = &mut self.resources;
+        res.dmabuf_cache.begin_frame();
+        if scene.surfaces.is_empty() {
+            return;
+        }
+        let params_size =
+            NonZeroU64::new(std::mem::size_of::<SurfaceParams>() as u64).expect("non-zero");
+        for (idx, surface) in scene
+            .surfaces
+            .iter()
+            .take(MAX_SURFACES_PER_FRAME as usize)
+            .enumerate()
+        {
+            if let Err(err) = res.dmabuf_cache.get_or_import(
+                &res.device,
+                &res.bind_group_layouts.surfaces,
+                &res.surface_params_buffer,
+                params_size,
+                &res.atlas_sampler,
+                &surface.dma_buf,
+            ) {
+                log::warn!("Failed to import DMA-BUF surface {}: {err:#}", surface.dma_buf.id);
+                continue;
+            }
+            let params = SurfaceParams {
+                bounds: surface.bounds.into(),
+                content_mask: surface.content_mask.bounds.into(),
+                corner_radii: [
+                    surface.corner_radii.top_left.0,
+                    surface.corner_radii.top_right.0,
+                    surface.corner_radii.bottom_right.0,
+                    surface.corner_radii.bottom_left.0,
+                ],
+                uv_rect: surface.uv_rect,
+                opacity: surface.opacity,
+                _pad: [0.0; 3],
+            };
+            let offset = idx as u64 * res.surface_params_stride;
+            res.queue
+                .write_buffer(&res.surface_params_buffer, offset, bytemuck::bytes_of(&params));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn draw_surfaces<'a>(
+        &'a self,
+        scene: &Scene,
+        range: std::ops::Range<usize>,
+        pass: &mut wgpu::RenderPass<'a>,
+    ) {
+        let res = self.resources();
+        pass.set_pipeline(&res.pipelines.surfaces);
+        pass.set_bind_group(0, &res.globals_bind_group, &[]);
+        for idx in range {
+            if idx as u64 >= MAX_SURFACES_PER_FRAME {
+                break;
+            }
+            let surface = &scene.surfaces[idx];
+            if let Some(bg) = res.dmabuf_cache.get(surface.dma_buf.id) {
+                let offset = (idx as u64 * res.surface_params_stride) as u32;
+                pass.set_bind_group(1, bg, &[offset]);
+                pass.draw(0..4, 0..1);
+            }
+        }
     }
 
     fn write_instances(

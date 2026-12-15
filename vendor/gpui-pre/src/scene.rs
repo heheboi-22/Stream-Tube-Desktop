@@ -763,6 +763,28 @@ impl From<PolychromeSprite> for Primitive {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+#[allow(missing_docs)]
+pub struct DmaBufPlane {
+    pub fd: std::sync::Arc<std::os::fd::OwnedFd>,
+    pub offset: u32,
+    pub stride: u32,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+#[allow(missing_docs)]
+pub struct DmaBufSurface {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub drm_format: u32,
+    pub drm_modifier: u64,
+    pub planes: smallvec::SmallVec<[DmaBufPlane; 4]>,
+    pub generation: u64,
+}
+
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct PaintSurface {
@@ -771,6 +793,14 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    #[cfg(target_os = "linux")]
+    pub dma_buf: std::sync::Arc<DmaBufSurface>,
+    #[cfg(target_os = "linux")]
+    pub corner_radii: Corners<ScaledPixels>,
+    #[cfg(target_os = "linux")]
+    pub uv_rect: [f32; 4],
+    #[cfg(target_os = "linux")]
+    pub opacity: f32,
 }
 
 impl From<PaintSurface> for Primitive {

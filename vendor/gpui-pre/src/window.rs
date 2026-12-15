@@ -5421,6 +5421,51 @@ impl Window {
         });
     }
 
+    /// Paint a zero-copy Linux DMA-BUF GPU surface into `bounds`, positioned according to
+    /// `image_bounds`, with rounded `corner_radii`.
+    #[cfg(target_os = "linux")]
+    pub fn paint_dma_buf_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        dma_buf: Arc<crate::DmaBufSurface>,
+    ) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let visible_bounds = bounds.intersect(&image_bounds);
+        if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
+            return;
+        }
+        if image_bounds.size.width <= Pixels::ZERO || image_bounds.size.height <= Pixels::ZERO {
+            return;
+        }
+
+        let u0 = (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width;
+        let v0 = (visible_bounds.origin.y - image_bounds.origin.y) / image_bounds.size.height;
+        let u_size = visible_bounds.size.width / image_bounds.size.width;
+        let v_size = visible_bounds.size.height / image_bounds.size.height;
+
+        let bounds_snapped = self.snap_bounds(visible_bounds);
+        let content_mask = self.snapped_content_mask();
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(visible_bounds.size)
+            .scale(self.scale_factor());
+        let opacity = self.element_opacity();
+
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: bounds_snapped,
+            content_mask,
+            dma_buf,
+            corner_radii,
+            uv_rect: [u0, v0, u_size, v_size],
+            opacity,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {

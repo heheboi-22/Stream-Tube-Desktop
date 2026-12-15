@@ -115,6 +115,12 @@ const EV_PROPERTY_CHANGE: c_int = 22;
 const EV_PLAYBACK_RESTART: c_int = 21;
 
 const RP_API_TYPE: c_int = 1;
+#[cfg(target_os = "linux")]
+const RP_OPENGL_INIT_PARAMS: c_int = 2;
+#[cfg(target_os = "linux")]
+const RP_OPENGL_FBO: c_int = 3;
+#[cfg(target_os = "linux")]
+const RP_FLIP_Y: c_int = 4;
 const RP_NEXT_FRAME_INFO: c_int = 11;
 const RP_BLOCK_FOR_TARGET_TIME: c_int = 12;
 const RP_SW_SIZE: c_int = 17;
@@ -125,6 +131,29 @@ const RENDER_UPDATE_FRAME: u64 = 1;
 const FRAME_PRESENT: u64 = 1;
 const FRAME_REDRAW: u64 = 2;
 const FRAME_REPEAT: u64 = 4;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct MpvOpenGlInitParams {
+    get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    get_proc_address_ctx: *mut c_void,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct MpvOpenGlFbo {
+    fbo: c_int,
+    w: c_int,
+    h: c_int,
+    internal_format: c_int,
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn mpv_egl_get_proc_address(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
+    let get_proc: unsafe extern "C" fn(*const c_char) -> *mut c_void =
+        unsafe { std::mem::transmute(ctx) };
+    unsafe { get_proc(name) }
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -481,11 +510,20 @@ pub struct VideoFrame {
     pub picture_serial: u64,
 }
 
+/// A zero-copy Linux GPU video frame backed by an exported DMA-BUF.
+#[cfg(target_os = "linux")]
+pub struct GpuVideoFrame {
+    pub surface: Arc<gpui_kit::DmaBufSurface>,
+    pub picture_serial: u64,
+}
+
 struct RenderShared {
     wake: Mutex<bool>,
     cv: Condvar,
     target: Mutex<(u32, u32)>,
     frame: Mutex<Option<VideoFrame>>,
+    #[cfg(target_os = "linux")]
+    gpu_frame: Mutex<Option<GpuVideoFrame>>,
     presented_frames: AtomicU64,
     stop: AtomicBool,
     force: AtomicBool,
@@ -494,6 +532,7 @@ struct RenderShared {
 pub struct Mpv {
     h: Arc<Handle>,
     render: Arc<RenderShared>,
+    gpu_render: bool,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -509,10 +548,25 @@ unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
 struct Block([u8; 64]);
 
 impl Mpv {
-    /// Creates a player. `events` receives property changes and frame notifications.
+    /// Creates a software-rendered player (used by previews and probes).
     pub fn new(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
+        Self::new_with_gpu(options, false, events)
+    }
+
+    /// Creates a player. When `prefer_gpu` is true on Linux, tries zero-copy EGL/DMA-BUF
+    /// rendering first and falls back to software rendering if unavailable.
+    pub fn new_with_gpu(
+        options: &[(&str, &str)],
+        prefer_gpu: bool,
+        events: impl Fn(MpvEvent) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
         let (_, f) = lib()?;
-        let events = Arc::new(events);
+        let events: Arc<dyn Fn(MpvEvent) + Send + Sync> = Arc::new(events);
+        #[cfg(target_os = "linux")]
+        let try_gpu = prefer_gpu && std::env::var_os("STREAMTUBE_FORCE_SW_RENDER").is_none();
+        #[cfg(not(target_os = "linux"))]
+        let _ = prefer_gpu;
+
         unsafe {
             let h = (f.create)();
             if h.is_null() {
@@ -525,6 +579,7 @@ impl Mpv {
             }
             let rc = (f.initialize)(h);
             if rc < 0 {
+                (f.terminate_destroy)(h);
                 return Err(anyhow!("mpv_initialize failed: {}", err_str(rc)));
             }
             for (i, (name, fmt)) in OBSERVED.iter().enumerate() {
@@ -536,26 +591,94 @@ impl Mpv {
                 cv: Condvar::new(),
                 target: Mutex::new((640, 360)),
                 frame: Mutex::new(None),
+                #[cfg(target_os = "linux")]
+                gpu_frame: Mutex::new(None),
                 presented_frames: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
             });
-            // render context
-            let api = CString::new("sw")?;
-            let mut params = [
-                mpv_render_param { kind: RP_API_TYPE, data: api.as_ptr() as *mut c_void },
-                mpv_render_param { kind: 0, data: std::ptr::null_mut() },
-            ];
-            let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
-            let rc = (f.rc_create)(&mut rctx, h, params.as_mut_ptr());
-            if rc < 0 {
-                (f.terminate_destroy)(h);
-                return Err(anyhow!("render context: {}", err_str(rc)));
-            }
-            (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
 
             let handle = Arc::new(Handle(h));
-            let mpv = Arc::new(Mpv { h: handle.clone(), render: render.clone(), threads: Mutex::new(Vec::new()) });
+
+            // render thread (owns EGL context when GPU zero-copy is enabled)
+            let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<bool, String>>(1);
+            let r = render.clone();
+            let frame_cb = events.clone();
+            let render_handle = handle.clone();
+            let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
+                let (_, f) = lib().unwrap();
+
+                #[cfg(target_os = "linux")]
+                if try_gpu {
+                    match super::egl::EglDmaBufContext::new() {
+                        Ok(mut egl) => {
+                            let api = CString::new("opengl").unwrap();
+                            let mut gl_init = MpvOpenGlInitParams {
+                                get_proc_address: mpv_egl_get_proc_address,
+                                get_proc_address_ctx: egl.get_proc_address_fn() as *mut c_void,
+                            };
+                            let mut params = [
+                                mpv_render_param { kind: RP_API_TYPE, data: api.as_ptr() as *mut c_void },
+                                mpv_render_param { kind: RP_OPENGL_INIT_PARAMS, data: (&mut gl_init as *mut MpvOpenGlInitParams).cast() },
+                                mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+                            ];
+                            let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
+                            let rc = (f.rc_create)(&mut rctx, render_handle.0, params.as_mut_ptr());
+                            if rc >= 0 {
+                                (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&r) as *mut c_void);
+                                let _ = init_tx.send(Ok(true));
+                                run_gpu_render_loop(f, RenderCtx(rctx), &mut egl, &r, &frame_cb);
+                                (f.rc_free)(rctx);
+                                drop(egl);
+                                return;
+                            } else {
+                                eprintln!("[mpv] OpenGL render context failed ({}), falling back to software", err_str(rc));
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[mpv] Headless EGL DMA-BUF init failed ({e:#}), falling back to software");
+                        }
+                    }
+                }
+
+                // Software render fallback (and default for previews / non-Linux)
+                let api = CString::new("sw").unwrap();
+                let mut params = [
+                    mpv_render_param { kind: RP_API_TYPE, data: api.as_ptr() as *mut c_void },
+                    mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+                ];
+                let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
+                let rc = (f.rc_create)(&mut rctx, render_handle.0, params.as_mut_ptr());
+                if rc < 0 {
+                    let _ = init_tx.send(Err(format!("render context: {}", err_str(rc))));
+                    return;
+                }
+                (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&r) as *mut c_void);
+                let _ = init_tx.send(Ok(false));
+                run_sw_render_loop(f, RenderCtx(rctx), &r, &frame_cb);
+                (f.rc_free)(rctx);
+            })?;
+
+            let gpu_render = match init_rx.recv() {
+                Ok(Ok(is_gpu)) => is_gpu,
+                Ok(Err(msg)) => {
+                    let _ = t2.join();
+                    (f.terminate_destroy)(h);
+                    return Err(anyhow!("{msg}"));
+                }
+                Err(_) => {
+                    let _ = t2.join();
+                    (f.terminate_destroy)(h);
+                    return Err(anyhow!("mpv-render thread exited during init"));
+                }
+            };
+
+            let mpv = Arc::new(Mpv {
+                h: handle.clone(),
+                render: render.clone(),
+                gpu_render,
+                threads: Mutex::new(Vec::new()),
+            });
 
             // event thread
             let ev_handle = handle.clone();
@@ -629,102 +752,13 @@ impl Mpv {
                 set_playback_awake(false, false);
             })?;
 
-            // render thread
-            let r = render.clone();
-            let frame_cb = events.clone();
-            let rc_ptr = RenderCtx(rctx);
-            let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
-                let rc_ptr = rc_ptr;
-                let (_, f) = lib().unwrap();
-                let mut buf: Vec<Block> = Vec::new();
-                let mut last_size = (0u32, 0u32);
-                let fmt = CString::new("bgr0").unwrap();
-                loop {
-                    {
-                        let mut w = r.wake.lock();
-                        while !*w && !r.stop.load(Ordering::Relaxed) {
-                            r.cv.wait(&mut w);
-                        }
-                        *w = false;
-                    }
-                    if r.stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let flags = (f.rc_update)(rc_ptr.0);
-                    let forced = r.force.swap(false, Ordering::Relaxed);
-                    if flags & RENDER_UPDATE_FRAME == 0 && !forced {
-                        continue;
-                    }
-                    let (tw, th) = *r.target.lock();
-                    let w = ((tw.max(16) + 15) / 16) * 16;
-                    let h = th.max(16);
-                    let stride = w as usize * 4;
-                    let bytes = stride * h as usize;
-                    let blocks = bytes.div_ceil(64);
-                    if (w, h) != last_size {
-                        // a new size reinterprets the old pixels at a different stride, which
-                        // shows up as streaks until mpv has a frame to draw: start from black
-                        last_size = (w, h);
-                        buf.clear();
-                        buf.resize(blocks, Block([0; 64]));
-                    }
-                    let mut size = [w as c_int, h as c_int];
-                    let mut stride_v: usize = stride;
-                    let mut no_block: c_int = 0;
-                    let mut params = [
-                        mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
-                        mpv_render_param { kind: RP_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
-                        mpv_render_param { kind: RP_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
-                        mpv_render_param { kind: RP_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
-                        mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
-                        mpv_render_param { kind: 0, data: std::ptr::null_mut() },
-                    ];
-                    let t0 = std::time::Instant::now();
-                    let mut info = RenderFrameInfo::default();
-                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
-                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
-                    let rc = (f.rc_render)(rc_ptr.0, params.as_mut_ptr());
-                    crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
-                    crate::perf::add(&crate::perf::MPV_FRAMES, 1);
-                    if rc < 0 {
-                        continue;
-                    }
-                    // one pass: copy each pixel out with its padding byte set to opaque
-                    // (the buffer is 64-byte aligned, so reading it as u32 is fine)
-                    let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
-                    let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
-                    // a frame the UI never picked up gives its buffer back; otherwise a
-                    // fresh one, written once (not zeroed first: ~8 MB a frame at 1080p)
-                    let mut data = r.frame.lock().take().map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
-                    data.clear();
-                    data.reserve_exact(bytes);
-                    for (d, s) in data.spare_capacity_mut()[..bytes].chunks_exact_mut(4).zip(src) {
-                        for (o, b) in d.iter_mut().zip((s | opaque).to_ne_bytes()) {
-                            o.write(b);
-                        }
-                    }
-                    // SAFETY: the loop above wrote all `bytes` bytes (bytes is w*h*4, src has w*h pixels)
-                    data.set_len(bytes);
-                    // Resizing the window and redrawing subtitles can both
-                    // repaint the last picture while the decoder is stuck.
-                    let new_picture = if info_result >= 0 {
-                        info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
-                    } else {
-                        flags & RENDER_UPDATE_FRAME != 0
-                    };
-                    let picture_serial = if new_picture {
-                        r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
-                    } else {
-                        r.presented_frames.load(Ordering::Relaxed)
-                    };
-                    *r.frame.lock() = Some(VideoFrame { width: w, height: h, data, picture_serial });
-                    frame_cb(MpvEvent::Frame);
-                }
-                (f.rc_free)(rc_ptr.0);
-            })?;
             mpv.threads.lock().extend([t1, t2]);
             Ok(mpv)
         }
+    }
+
+    pub fn is_gpu_render(&self) -> bool {
+        self.gpu_render
     }
 
     /// Sets the size frames are rendered at (physical pixels).
@@ -752,6 +786,11 @@ impl Mpv {
 
     pub fn take_frame(&self) -> Option<VideoFrame> {
         self.render.frame.lock().take()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn take_gpu_frame(&self) -> Option<GpuVideoFrame> {
+        self.render.gpu_frame.lock().take()
     }
 
     pub fn command(&self, args: &[&str]) -> Result<()> {
@@ -860,6 +899,164 @@ impl Drop for Mpv {
                 (f.terminate_destroy)(self.h.0);
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn run_gpu_render_loop(
+    f: &Fns,
+    rc_ptr: RenderCtx,
+    egl: &mut super::egl::EglDmaBufContext,
+    r: &Arc<RenderShared>,
+    frame_cb: &Arc<dyn Fn(MpvEvent) + Send + Sync>,
+) {
+    loop {
+        {
+            let mut w = r.wake.lock();
+            while !*w && !r.stop.load(Ordering::Relaxed) {
+                r.cv.wait(&mut w);
+            }
+            *w = false;
+        }
+        if r.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let flags = unsafe { (f.rc_update)(rc_ptr.0) };
+        let forced = r.force.swap(false, Ordering::Relaxed);
+        if flags & RENDER_UPDATE_FRAME == 0 && !forced {
+            continue;
+        }
+        let (tw, th) = *r.target.lock();
+        let w = ((tw.max(16) + 15) / 16) * 16;
+        let h = th.max(16);
+        if let Err(e) = egl.ensure_ring(w, h) {
+            eprintln!("[mpv] EGL DMA-BUF FBO ring resize ({w}x{h}) failed: {e:#}");
+            continue;
+        }
+        let (fbo_id, surface) = egl.next_slot();
+        let mut fbo = MpvOpenGlFbo {
+            fbo: fbo_id,
+            w: w as c_int,
+            h: h as c_int,
+            internal_format: 0,
+        };
+        let mut flip_y: c_int = 1;
+        let mut no_block: c_int = 0;
+        let mut params = [
+            mpv_render_param { kind: RP_OPENGL_FBO, data: (&mut fbo as *mut MpvOpenGlFbo).cast() },
+            mpv_render_param { kind: RP_FLIP_Y, data: (&mut flip_y as *mut c_int).cast() },
+            mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: (&mut no_block as *mut c_int).cast() },
+            mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+        ];
+        let t0 = std::time::Instant::now();
+        let mut info = RenderFrameInfo::default();
+        let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
+        let info_result = unsafe { (f.rc_get_info)(rc_ptr.0, param) };
+        let rc = unsafe { (f.rc_render)(rc_ptr.0, params.as_mut_ptr()) };
+        if rc >= 0 {
+            // Ensure GPU writes to the DMA-BUF complete before Vulkan samples it.
+            egl.finish();
+        }
+        crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
+        crate::perf::add(&crate::perf::MPV_FRAMES, 1);
+        if rc < 0 {
+            continue;
+        }
+        let new_picture = if info_result >= 0 {
+            info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
+        } else {
+            flags & RENDER_UPDATE_FRAME != 0
+        };
+        let picture_serial = if new_picture {
+            r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            r.presented_frames.load(Ordering::Relaxed)
+        };
+        *r.gpu_frame.lock() = Some(GpuVideoFrame { surface, picture_serial });
+        frame_cb(MpvEvent::Frame);
+    }
+}
+
+unsafe fn run_sw_render_loop(
+    f: &Fns,
+    rc_ptr: RenderCtx,
+    r: &Arc<RenderShared>,
+    frame_cb: &Arc<dyn Fn(MpvEvent) + Send + Sync>,
+) {
+    let mut buf: Vec<Block> = Vec::new();
+    let mut last_size = (0u32, 0u32);
+    let fmt = CString::new("bgr0").unwrap();
+    loop {
+        {
+            let mut w = r.wake.lock();
+            while !*w && !r.stop.load(Ordering::Relaxed) {
+                r.cv.wait(&mut w);
+            }
+            *w = false;
+        }
+        if r.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let flags = unsafe { (f.rc_update)(rc_ptr.0) };
+        let forced = r.force.swap(false, Ordering::Relaxed);
+        if flags & RENDER_UPDATE_FRAME == 0 && !forced {
+            continue;
+        }
+        let (tw, th) = *r.target.lock();
+        let w = ((tw.max(16) + 15) / 16) * 16;
+        let h = th.max(16);
+        let stride = w as usize * 4;
+        let bytes = stride * h as usize;
+        let blocks = bytes.div_ceil(64);
+        if (w, h) != last_size {
+            last_size = (w, h);
+            buf.clear();
+            buf.resize(blocks, Block([0; 64]));
+        }
+        let mut size = [w as c_int, h as c_int];
+        let mut stride_v: usize = stride;
+        let mut no_block: c_int = 0;
+        let mut params = [
+            mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
+            mpv_render_param { kind: RP_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
+            mpv_render_param { kind: RP_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
+            mpv_render_param { kind: RP_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
+            mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
+            mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+        ];
+        let t0 = std::time::Instant::now();
+        let mut info = RenderFrameInfo::default();
+        let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
+        let info_result = unsafe { (f.rc_get_info)(rc_ptr.0, param) };
+        let rc = unsafe { (f.rc_render)(rc_ptr.0, params.as_mut_ptr()) };
+        crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
+        crate::perf::add(&crate::perf::MPV_FRAMES, 1);
+        if rc < 0 {
+            continue;
+        }
+        let src = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4) };
+        let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+        let mut data = r.frame.lock().take().map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
+        data.clear();
+        data.reserve_exact(bytes);
+        for (d, s) in data.spare_capacity_mut()[..bytes].chunks_exact_mut(4).zip(src) {
+            for (o, b) in d.iter_mut().zip((s | opaque).to_ne_bytes()) {
+                o.write(b);
+            }
+        }
+        unsafe { data.set_len(bytes) };
+        let new_picture = if info_result >= 0 {
+            info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
+        } else {
+            flags & RENDER_UPDATE_FRAME != 0
+        };
+        let picture_serial = if new_picture {
+            r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            r.presented_frames.load(Ordering::Relaxed)
+        };
+        *r.frame.lock() = Some(VideoFrame { width: w, height: h, data, picture_serial });
+        frame_cb(MpvEvent::Frame);
     }
 }
 

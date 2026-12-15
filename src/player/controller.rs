@@ -99,6 +99,8 @@ pub struct Player {
     feedback_serial: u64,
     pub eof: bool,
     pub frame: Option<Arc<RenderImage>>,
+    #[cfg(target_os = "linux")]
+    pub gpu_frame: Option<Arc<DmaBufSurface>>,
     old_frames: Vec<Arc<RenderImage>>,
     pub video_size: (f64, f64),
     pub segments: Vec<Segment>,
@@ -319,6 +321,8 @@ impl Player {
             feedback_serial: 0,
             eof: false,
             frame: None,
+            #[cfg(target_os = "linux")]
+            gpu_frame: None,
             old_frames: Vec::new(),
             video_size: (16.0, 9.0),
             segments: Vec::new(),
@@ -451,6 +455,10 @@ impl Player {
             if let Some(frame) = self.frame.take() {
                 cx.drop_image(frame, None);
             }
+            #[cfg(target_os = "linux")]
+            {
+                self.gpu_frame = None;
+            }
             for frame in self.old_frames.drain(..) {
                 cx.drop_image(frame, None);
             }
@@ -466,6 +474,25 @@ impl Player {
         self.mpv = None;
     }
 
+    pub fn has_frame(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.gpu_frame.is_some() {
+            return true;
+        }
+        self.frame.is_some()
+    }
+
+    pub fn frame_dims(&self) -> Option<(f32, f32)> {
+        #[cfg(target_os = "linux")]
+        if let Some(g) = &self.gpu_frame {
+            return Some((g.width as f32, g.height as f32));
+        }
+        self.frame
+            .as_ref()
+            .map(|f| f.size(0))
+            .map(|d| (i32::from(d.width) as f32, i32::from(d.height) as f32))
+    }
+
     fn ensure_mpv(&mut self, cx: &mut Context<Self>) -> Option<Arc<Mpv>> {
         if let Some(m) = &self.mpv {
             return Some(m.clone());
@@ -474,7 +501,15 @@ impl Player {
         let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
         let vol = format!("{}", s.volume.round());
         let ua = crate::api::http::BROWSER_UA;
-        let hw = if s.hwdec { "auto-copy" } else { "no" };
+        #[cfg(target_os = "linux")]
+        let prefer_gpu = std::env::var_os("STREAMTUBE_FORCE_SW_RENDER").is_none();
+        #[cfg(not(target_os = "linux"))]
+        let prefer_gpu = false;
+        let hw = if s.hwdec {
+            if prefer_gpu { "auto" } else { "auto-copy" }
+        } else {
+            "no"
+        };
         let opts: Vec<(&str, &str)> = vec![
             ("vo", "libmpv"),
             ("vid", if self.video_visible() { "auto" } else { "no" }),
@@ -543,7 +578,7 @@ impl Player {
         }
         let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let t_init = std::time::Instant::now();
-        let created = Mpv::new(&refs, move |ev| {
+        let created = Mpv::new_with_gpu(&refs, prefer_gpu, move |ev| {
             let _ = tx.unbounded_send(ev);
         });
         if crate::perf::on() {
@@ -551,6 +586,9 @@ impl Player {
         }
         match created {
             Ok(m) => {
+                if s.hwdec && prefer_gpu && !m.is_gpu_render() {
+                    m.set("hwdec", "auto-copy");
+                }
                 self.mpv = Some(m.clone());
                 self.engine_generation += 1;
                 self.apply_ab_loop();
@@ -618,13 +656,32 @@ impl Player {
         match ev {
             MpvEvent::Frame => {
                 if !self.foreground && !self.in_pip {
-                    if let Some(mpv) = &self.mpv { let _ = mpv.take_frame(); }
+                    if let Some(mpv) = &self.mpv {
+                        let _ = mpv.take_frame();
+                        #[cfg(target_os = "linux")]
+                        let _ = mpv.take_gpu_frame();
+                    }
                     return;
                 }
                 let t0 = std::time::Instant::now();
                 crate::perf::add(&crate::perf::UI_FRAMES, 1);
                 let _g = scopeguard(move || crate::perf::add(&crate::perf::UI_HANDLE_US, t0.elapsed().as_micros() as u64));
                 if let Some(m) = &self.mpv {
+                    #[cfg(target_os = "linux")]
+                    if m.is_gpu_render() {
+                        if let Some(f) = m.take_gpu_frame() {
+                            if self.hold_picture == Some(f.picture_serial) {
+                                return;
+                            }
+                            self.hold_picture = None;
+                            self.gpu_frame = Some(f.surface);
+                            if let Some(old) = self.frame.take() {
+                                cx.drop_image(old, None);
+                            }
+                            cx.notify();
+                        }
+                        return;
+                    }
                     if let Some(f) = m.take_frame() {
                         // A seek or reload can redraw an empty surface before
                         // the first decoded picture at the new position arrives.
@@ -713,7 +770,7 @@ impl Player {
                 // A hidden window shows no clock either: a couple of updates a second do.
                 let quiet = matches!(name, "time-pos" | "demuxer-cache-time" | "demuxer-cache-state")
                     && !self.paused
-                    && ((!self.audio_only && self.frame.is_some()) || self.window_hidden)
+                    && ((!self.audio_only && self.has_frame()) || self.window_hidden)
                     && self.last_prop_notify.elapsed() < std::time::Duration::from_millis(500);
                 match (name, val) {
                     ("time-pos", PropValue::Double(t)) => {
@@ -1247,6 +1304,10 @@ impl Player {
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.gpu_frame = None;
+        }
         let _ = mpv.command(&["stop"]);
         self.apply_ab_loop();
         // mpv can still redraw the stopped video's last picture (when the player moves to
@@ -1629,7 +1690,12 @@ impl Player {
         let s = store::settings_snapshot();
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
-            m.set("hwdec", if s.hwdec { "auto-copy" } else { "no" });
+            let hw = if s.hwdec {
+                if m.is_gpu_render() { "auto" } else { "auto-copy" }
+            } else {
+                "no"
+            };
+            m.set("hwdec", hw);
             m.set(
                 "af",
                 &audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
@@ -1751,6 +1817,10 @@ impl Player {
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.gpu_frame = None;
+        }
         let t = self.time;
         self.load_current(Some(t), true, cx);
     }
@@ -1825,6 +1895,14 @@ impl Player {
             }
             let hw = st("hwdec-current").filter(|s| s != "no").unwrap_or_else(|| translate("off (software)").into());
             out.push(("Hardware decoding", hw));
+            out.push((
+                "Render path",
+                if m.is_gpu_render() {
+                    "GPU zero-copy (DMA-BUF)".into()
+                } else {
+                    "CPU software".into()
+                },
+            ));
             let color = [st("video-params/colormatrix"), st("video-params/primaries"), st("video-params/gamma")].into_iter().flatten().collect::<Vec<_>>();
             if !color.is_empty() {
                 out.push(("Color", color.join(" / ")));
@@ -2360,6 +2438,10 @@ impl Player {
         self.reset_queue();
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.gpu_frame = None;
         }
         self.sync_idle(cx);
         cx.notify();

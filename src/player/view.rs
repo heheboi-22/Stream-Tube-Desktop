@@ -517,6 +517,9 @@ impl Render for PlayerView {
         let time = self.drag_seek.map(|f| f as f64 * pl.duration).unwrap_or(pl.time);
         let duration = pl.duration;
         let frame = pl.frame.clone();
+        #[cfg(target_os = "linux")]
+        let gpu_frame = pl.gpu_frame.clone();
+        let has_frame = pl.has_frame();
         let loading = pl.loading || pl.buffering || (pl.seeking && !pl.paused);
         let error = pl.error.clone().or(pl.init_error.clone());
         let audio_only = pl.audio_only;
@@ -551,8 +554,10 @@ impl Render for PlayerView {
             && !self.pip;
         let aspect = if full_height { aspect.without_zoom() } else { aspect };
         let auto_trim = pl.auto_crop.trim;
-        let short_cover = video.as_ref().filter(|_| ui.shorts && !mini && !self.pip && !audio_only && (pl.loading || frame.is_none()) && error.is_none());
+        let short_cover = video.as_ref().filter(|_| ui.shorts && !mini && !self.pip && !audio_only && (pl.loading || !has_frame) && error.is_none());
         let picture = frame.clone().filter(|_| !audio_only && short_cover.is_none());
+        #[cfg(target_os = "linux")]
+        let gpu_picture = gpu_frame.filter(|_| !audio_only && short_cover.is_none());
         let captions = pl.caption.is_some() && !audio_only;
 
         // ── video surface ──
@@ -604,7 +609,39 @@ impl Render for PlayerView {
                     },
                     move |bounds, _, window, _| {
                         // the frame, cropped / zoomed for the aspect mode; what falls
-                        // outside the player is clipped by paint_image
+                        // outside the player is clipped by paint_dma_buf_surface / paint_image
+                        #[cfg(target_os = "linux")]
+                        if let Some(g) = gpu_picture {
+                            let fsize = (g.width as f32, g.height as f32);
+                            let (region, fit) = aspect::resolve(aspect, fsize, (vsize.0 as f32, vsize.1 as f32), auto_trim);
+                            let layout = aspect::layout((f32::from(bounds.size.width), f32::from(bounds.size.height)), fsize, region, fit);
+                            let (x, y, w, h) = layout;
+                            let image = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
+                            let clip = if full_height {
+                                let (x, y, w, h) = region.in_frame(layout);
+                                let visible = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
+                                bounds.intersect(&visible)
+                            } else {
+                                bounds
+                            };
+                            window.paint_dma_buf_surface(clip, image, corners, g);
+                        } else if let Some(f) = picture {
+                            let dims = f.size(0);
+                            let fsize = (i32::from(dims.width) as f32, i32::from(dims.height) as f32);
+                            let (region, fit) = aspect::resolve(aspect, fsize, (vsize.0 as f32, vsize.1 as f32), auto_trim);
+                            let layout = aspect::layout((f32::from(bounds.size.width), f32::from(bounds.size.height)), fsize, region, fit);
+                            let (x, y, w, h) = layout;
+                            let image = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
+                            let clip = if full_height {
+                                let (x, y, w, h) = region.in_frame(layout);
+                                let visible = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
+                                bounds.intersect(&visible)
+                            } else {
+                                bounds
+                            };
+                            let _ = window.paint_image(clip, image, corners, f, 0, false);
+                        }
+                        #[cfg(not(target_os = "linux"))]
                         if let Some(f) = picture {
                             let dims = f.size(0);
                             let fsize = (i32::from(dims.width) as f32, i32::from(dims.height) as f32);
@@ -1084,8 +1121,7 @@ impl PlayerView {
         let video = if vsize.0 > 0.0 && vsize.1 > 0.0 { (vsize.0 as f32, vsize.1 as f32) } else { (16.0, 9.0) };
         let (fsize, trim) = {
             let pl = self.player.read(cx);
-            let dims = pl.frame.as_ref().map(|f| f.size(0));
-            (dims.map(|d| (i32::from(d.width) as f32, i32::from(d.height) as f32)).unwrap_or(video), pl.auto_crop.trim)
+            (pl.frame_dims().unwrap_or(video), pl.auto_crop.trim)
         };
         let (region, fit) = aspect::resolve(mode, fsize, video, trim);
         let layout = aspect::layout((aw, ah), fsize, region, fit);
@@ -1219,8 +1255,7 @@ impl PlayerView {
         let video = if vsize.0 > 0.0 && vsize.1 > 0.0 { (vsize.0 as f32, vsize.1 as f32) } else { (16.0, 9.0) };
         let (fsize, trim) = {
             let pl = self.player.read(cx);
-            let dims = pl.frame.as_ref().map(|f| f.size(0));
-            (dims.map(|d| (i32::from(d.width) as f32, i32::from(d.height) as f32)).unwrap_or(video), pl.auto_crop.trim)
+            (pl.frame_dims().unwrap_or(video), pl.auto_crop.trim)
         };
         let (region, fit) = aspect::resolve(mode, fsize, video, trim);
         let layout = aspect::layout((aw, ah), fsize, region, fit);

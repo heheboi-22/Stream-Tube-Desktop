@@ -456,17 +456,31 @@ impl WgpuContext {
             .using_resolution(adapter.limits())
             .using_alignment(adapter.limits());
 
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("gpui_device"),
-                required_features,
-                required_limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                trace: wgpu::Trace::Off,
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"))?;
+        let device_desc = wgpu::DeviceDescriptor {
+            label: Some("gpui_device"),
+            required_features,
+            required_limits: required_limits.clone(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        };
+
+        #[cfg(target_os = "linux")]
+        let dmabuf_device = if adapter.get_info().backend == wgpu::Backend::Vulkan {
+            Self::try_create_vulkan_dmabuf_device(adapter, &device_desc)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let dmabuf_device: Option<(wgpu::Device, wgpu::Queue)> = None;
+
+        let (device, queue) = match dmabuf_device {
+            Some(pair) => pair,
+            None => adapter
+                .request_device(&device_desc)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"))?,
+        };
 
         Ok((
             device,
@@ -474,6 +488,55 @@ impl WgpuContext {
             dual_source_blending,
             color_atlas_texture_format,
         ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_create_vulkan_dmabuf_device(
+        adapter: &wgpu::Adapter,
+        desc: &wgpu::DeviceDescriptor<'_>,
+    ) -> Option<(wgpu::Device, wgpu::Queue)> {
+        let extra_exts = [
+            ash::khr::external_memory_fd::NAME,
+            ash::ext::external_memory_dma_buf::NAME,
+            ash::ext::image_drm_format_modifier::NAME,
+        ];
+        let hal_device = unsafe {
+            let hal_adapter = adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
+            let caps = hal_adapter.physical_device_capabilities();
+            if !extra_exts.iter().all(|ext| caps.supports_extension(ext)) {
+                log::info!("Vulkan adapter lacks DMA-BUF import extensions; using default device");
+                return None;
+            }
+            let cb = Box::new(move |args: wgpu::hal::vulkan::CreateDeviceCallbackArgs<'_, '_, '_>| {
+                for ext in extra_exts {
+                    if !args.extensions.contains(&ext) {
+                        args.extensions.push(ext);
+                    }
+                }
+            });
+            match hal_adapter.open_with_callback(
+                desc.required_features,
+                &desc.required_limits,
+                &desc.memory_hints,
+                Some(cb),
+            ) {
+                Ok(dev) => dev,
+                Err(e) => {
+                    log::warn!("Failed to open Vulkan device with DMA-BUF extensions: {e}");
+                    return None;
+                }
+            }
+        };
+        match unsafe { adapter.create_device_from_hal::<wgpu::hal::api::Vulkan>(hal_device, desc) } {
+            Ok(pair) => {
+                log::info!("Enabled Vulkan DMA-BUF external memory extensions on wgpu device");
+                Some(pair)
+            }
+            Err(e) => {
+                log::warn!("create_device_from_hal failed, falling back to request_device: {e}");
+                None
+            }
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
