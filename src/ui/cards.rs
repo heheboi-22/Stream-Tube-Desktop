@@ -9,6 +9,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 // ───────────────────────── watched progress cache ─────────────────────────
 
@@ -163,7 +164,16 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         // sddefault/hqdefault) wins over the size, the image ends up taller than
         // the card and shows top-aligned with the bottom cut off
         // overflow_hidden clips to a rectangle, so the image rounds its own corners
-        .child(img(SharedString::from(url)).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover))
+        .child({
+            let image = img(SharedString::from(url.clone())).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover);
+            // a DeArrow frame the thumbnail service can't give falls back to YouTube's (#585)
+            if url != v.thumbnail && !v.thumbnail.is_empty() {
+                let original = SharedString::from(v.thumbnail.clone());
+                image.with_fallback(move || img(original.clone()).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover).into_any_element())
+            } else {
+                image
+            }
+        })
         .child(crate::player::preview::slot_marker(&v.id, cx))
         .children(badge(v, cx))
         .when_some(progress.filter(|p| *p > 0.01), |d, pr| {
@@ -287,7 +297,13 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
         let _ = open::that(format!("https://www.youtube.com/watch?v={id2}"));
     }));
     let hid = v.clone();
-    items.push(MenuItem::new("eye-off", t("Not interested"), move |_, cx| hide_video(&hid, cx)));
+    items.push(MenuItem::new("eye-off", t("Hide video"), move |_, cx| hide_video(&hid, cx)));
+    // only when the account can actually carry the signal, so the item never
+    // pretends to do what a local hide already does
+    if let Some(token) = v.feedback_token.clone().filter(|_| crate::api::history::Account::current().is_some()) {
+        let v = v.clone();
+        items.push(MenuItem::new("thumbs-down", t("Not interested"), move |_, cx| not_interested(&v, &token, cx)));
+    }
     if let Some(cid) = v.channel_id.clone() {
         let name = v.channel_name.clone();
         items.push(MenuItem::new("ban", t("Don't recommend channel"), move |_, cx| {
@@ -313,19 +329,58 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     items
 }
 
-/// Hides a video from feeds ("Not interested"): adds it to `hidden_videos`.
+/// How long a hide's Undo stays in the toast: youtube.com keeps it about five seconds.
+const UNDO_TOAST: Duration = Duration::from_secs(5);
+
+/// Hides a video from feeds; the toast's Undo brings it back.
 fn hide_video(v: &VideoItem, cx: &mut App) {
     let (id, title) = (v.id.clone(), v.title.clone());
+    if store::settings_snapshot().hidden_videos.iter().any(|(i, _)| *i == id) {
+        return;
+    }
+    crate::player::preview::stop(cx);
     store::update_settings(|s| {
         if !s.hidden_videos.iter().any(|(i, _)| *i == id) {
-            s.hidden_videos.push((id, title));
+            s.hidden_videos.push((id.clone(), title));
         }
     });
-    toast(cx, t("Video hidden. Manage in Settings → Content filters"));
+    let undo_id = id.clone();
+    let undo: Arc<dyn Fn(&mut Window, &mut App)> = Arc::new(move |_window, cx| unhide_video(&undo_id, cx));
+    toast_with_actions_for(cx, t("Video hidden"), vec![(t("Undo").into(), undo)], UNDO_TOAST);
     cx.refresh_windows();
 }
 
-/// Top-right × on a video card; same as "Not interested". Hidden once the video is hidden.
+/// Takes a video back out of `hidden_videos` (the toast's Undo).
+fn unhide_video(id: &str, cx: &mut App) {
+    store::update_settings(|s| s.hidden_videos.retain(|(v, _)| v != id));
+    cx.refresh_windows();
+}
+
+/// youtube.com's "Not interested": sends the item's feedback token to the
+/// account, then hides the video. No Undo: the local card can come back, but
+/// the recommendation signal itself cannot be taken back.
+fn not_interested(v: &VideoItem, token: &str, cx: &mut App) {
+    let Some(account) = crate::api::history::Account::current() else { return };
+    let (token, id, title) = (token.to_string(), v.id.clone(), v.title.clone());
+    cx.spawn(async move |cx| {
+        let result = blocking(move || account.feedback(&token)).await;
+        let _ = cx.update(|cx| match result {
+            Ok(()) => {
+                store::update_settings(|s| {
+                    if !s.hidden_videos.iter().any(|(i, _)| *i == id) {
+                        s.hidden_videos.push((id.clone(), title));
+                    }
+                });
+                cx.refresh_windows();
+            }
+            Err(_) => toast(cx, t("Something went wrong")),
+        });
+    })
+    .detach();
+}
+
+/// Top-right × on a video card; same as the menu's Hide video. Shown while the
+/// pointer is over the card, like its hover backdrop.
 fn hide_button(id: SharedString, v: &VideoItem, cx: &App) -> Stateful<Div> {
     let p = pal(cx);
     let v = v.clone();
@@ -342,6 +397,8 @@ fn hide_button(id: SharedString, v: &VideoItem, cx: &App) -> Stateful<Div> {
         .cursor_pointer()
         .bg(hsla(0., 0., 0., 0.55))
         .hover(move |s| s.bg(p.hover))
+        .invisible()
+        .group_hover("card", |s| s.visible())
         .child(icon("x").size_3p5().text_color(white()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {

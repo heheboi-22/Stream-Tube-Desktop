@@ -1071,11 +1071,13 @@ fn parse_player(r: &Value) -> StreamInfo {
         if url.is_empty() {
             continue;
         }
+        let base = url.replace("&fmt=srv3", "");
         info.captions.push(CaptionTrack {
             lang: s(t, "/languageCode").unwrap_or_default(),
             name: t.get("name").map(text).unwrap_or_default(),
-            json3_url: Some(format!("{}&fmt=json3", url.replace("&fmt=srv3", ""))),
-            url: format!("{}&fmt=vtt", url.replace("&fmt=srv3", "")),
+            json3_url: Some(format!("{base}&fmt=json3")),
+            srv3_url: Some(format!("{base}&fmt=srv3")),
+            url: format!("{base}&fmt=vtt"),
             auto: t.get("kind").and_then(Value::as_str) == Some("asr"),
         });
     }
@@ -1355,7 +1357,8 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
     for (tracks, auto) in [(&v["subtitles"], false), (&v["automatic_captions"], true)] {
         if let Some(m) = tracks.as_object() {
             for (code, list) in m {
-                if let Some(vtt) = list.as_array().and_then(|a| a.iter().find(|x| s(x, "/ext").as_deref() == Some("vtt"))) {
+                let by_ext = |ext: &str| list.as_array()?.iter().find(|item| item["ext"] == ext);
+                if let Some(vtt) = by_ext("vtt") {
                     // Keep actual tracks, including multiple ASR languages. A timedtext
                     // URL with tlang requests an on-demand translation of another track.
                     let url = s(vtt, "/url").unwrap_or_default();
@@ -1369,7 +1372,8 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
                         lang: code.clone(),
                         name: s(vtt, "/name").unwrap_or(code.clone()),
                         url,
-                        json3_url: list.as_array().and_then(|items| items.iter().find(|item| item["ext"] == "json3")).and_then(|item| s(item, "/url")),
+                        json3_url: by_ext("json3").and_then(|item| s(item, "/url")),
+                        srv3_url: by_ext("srv3").and_then(|item| s(item, "/url")),
                         auto,
                     });
                 }

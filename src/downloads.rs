@@ -57,6 +57,22 @@ pub const FORMATS: &[(&str, &str, bool)] = &[
     ("audio", "Audio only", true),
 ];
 
+/// Where a video stands in the download list: `Some(true)` once a finished
+/// download's file is still on disk, `Some(false)` while one is queued or running.
+pub fn video_state(id: &str, cx: &App) -> Option<bool> {
+    let d = cx.try_global::<Downloads>()?;
+    let jobs = d.jobs.lock();
+    let mut state = None;
+    for j in jobs.iter().filter(|j| j.video.id == id && !TRANSCRIPTS.iter().any(|(f, _)| *f == j.format)) {
+        match &j.status {
+            JobStatus::Done(path) if std::path::Path::new(path).is_file() => return Some(true),
+            JobStatus::Queued | JobStatus::Running => state = Some(false),
+            _ => {}
+        }
+    }
+    state
+}
+
 /// Starts several downloads, asking for the folder at most once.
 pub fn start_many(videos: Vec<VideoItem>, cx: &mut App) {
     if videos.is_empty() {

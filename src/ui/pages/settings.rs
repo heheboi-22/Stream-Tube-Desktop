@@ -50,6 +50,8 @@ pub struct SettingsPage {
     /// right before the button's own click would reopen it)
     open_dd: Option<&'static str>,
     dd_closed_at: std::time::Instant,
+    cap_drag: Option<u32>,
+    cap_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     search: Entity<InputState>,
     /// SponsorBlock contribution stats for the private ID (None while loading)
     sb_stats: Option<Result<crate::api::services::SbUserInfo, String>>,
@@ -129,6 +131,8 @@ impl SettingsPage {
             tools_gen: crate::downloads::tools_generation(),
             open_dd: None,
             dd_closed_at: std::time::Instant::now() - std::time::Duration::from_secs(5),
+            cap_drag: None,
+            cap_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             search,
             sb_stats: None,
             sb_serial: 0,
@@ -212,10 +216,10 @@ thread_local! {
     static QUERY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES, CAPTION_SIZES};
+use crate::player::controller::{CAPTION_ALIGNS, CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES, caption_size_at, caption_size_frac, caption_size_percent};
 
 /// How captions will look with the current settings, over a stand-in for video.
-fn caption_preview(s: &Settings) -> AnyElement {
+fn caption_preview(s: &Settings, size: u32) -> AnyElement {
     let rgba = |rgb: u32, pct: u32| {
         let mut c: Hsla = rgb_to(rgb);
         c.a = pct.min(100) as f32 / 100.0;
@@ -226,7 +230,7 @@ fn caption_preview(s: &Settings) -> AnyElement {
         .py_0p5()
         .font_family(crate::player::controller::caption_font(&s.caption_font))
         // the player's caption size is for a 720p frame; this box is about a third of that
-        .text_size(px(s.caption_size as f32 * 0.45))
+        .text_size(px(size as f32 * 0.45))
         .text_color(rgba(s.caption_color, s.caption_opacity))
         .when(s.caption_background, |d| d.bg(rgba(s.caption_bg_color, s.caption_bg_opacity)))
         .child(t("Captions look like this"));
@@ -235,7 +239,12 @@ fn caption_preview(s: &Settings) -> AnyElement {
         .h(px(90.))
         .flex()
         .items_end()
-        .justify_center()
+        .map(|d| match s.caption_align.as_str() {
+            "left" => d.justify_start(),
+            "right" => d.justify_end(),
+            _ => d.justify_center(),
+        })
+        .px_3()
         .pb_3()
         .rounded_lg()
         .bg(gpui_kit::linear_gradient(
@@ -426,6 +435,77 @@ impl SettingsPage {
         self.select(id, label, 200., items, set, cx)
     }
 
+    fn caption_size_slider(&self, size: u32, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let frac = caption_size_frac(size);
+        let bounds = self.cap_bounds.clone();
+        let at = |this: &Self, x: Pixels| {
+            let b = this.cap_bounds.get();
+            let w: f32 = b.size.width.into();
+            let dx: f32 = (x - b.origin.x).into();
+            caption_size_at(if w > 0.0 { dx / w } else { 0.0 })
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .child(div().text_xs().text_color(p.text2).child("A"))
+            .child(
+                div()
+                    .id("capsize")
+                    .relative()
+                    .w(px(200.))
+                    .py_3()
+                    .cursor_pointer()
+                    .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(p.hover)
+                            .child(div().h_full().rounded_full().w(relative(frac)).bg(p.accent))
+                            .child(div().absolute().top(px(-5.)).left(relative(frac)).ml(px(-7.)).size(px(14.)).rounded_full().bg(p.accent)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.cap_drag = Some(at(this, ev.position.x));
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                        if this.cap_drag.is_none() {
+                            return;
+                        }
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.finish_caption_drag(window, cx);
+                            return;
+                        }
+                        let size = at(this, ev.position.x);
+                        if this.cap_drag != Some(size) {
+                            this.cap_drag = Some(size);
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.finish_caption_drag(window, cx)))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.finish_caption_drag(window, cx))),
+            )
+            .child(div().text_xl().text_color(p.text2).child("A"))
+            .child(div().flex_none().w_12().text_right().text_sm().text_color(p.text2).child(format!("{}%", caption_size_percent(size))))
+            .into_any_element()
+    }
+
+    fn finish_caption_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(size) = self.cap_drag.take() {
+            store::update_settings(|s| s.caption_size = size);
+            after_change("capsize", window, cx);
+            cx.notify();
+        }
+    }
+
     fn app_language(&self, current: AppLanguage, cx: &mut Context<Self>) -> AnyElement {
         let mut label = String::new();
         let items = AppLanguage::OPTIONS.iter().map(|&(language, name)| {
@@ -437,6 +517,7 @@ impl SettingsPage {
                 AppLanguage::Azerbaijani => "POMI (MrPOMIDOR4EK)",
                 AppLanguage::Russian => "Kushida",
                 AppLanguage::Vietnamese => "byocao",
+                AppLanguage::PortugueseBrazil => "reginaldosevero",
                 _ => "",
             };
             (name.to_string(), credit.to_string(), selected, language)
@@ -632,6 +713,7 @@ impl SettingsPage {
             ))
             .child(row("Remember last quality", "Use the quality you picked last as the default", switch("rq", s.remember_quality, |s, v| s.remember_quality = v, cx), cx))
             .child(row("Double-click for fullscreen", "", switch("dcf", s.double_click_fullscreen, |s, v| s.double_click_fullscreen = v, cx), cx))
+            .child(row("Scroll over video to change volume", "", switch("video-wheel-volume", s.video_wheel_volume, |s, v| s.video_wheel_volume = v, cx), cx))
             .child(row("Exit fullscreen when a video ends", "", switch("efe", s.exit_fullscreen_at_end, |s, v| s.exit_fullscreen_at_end = v, cx), cx))
             .child(row(
                 "Controls shade",
@@ -690,6 +772,10 @@ impl SettingsPage {
                     )
                 } else {
                     match crate::api::web::account_name().filter(|_| crate::api::web::connected()) {
+                        Some(name) if crate::api::web::expired() => (
+                            tf!("{0}: YouTube no longer accepts this browser session, so videos you watch here don't reach your YouTube history. Connect it again", name),
+                            pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
+                        ),
                         Some(name) => (
                             tf!("Connected as {0}. Videos you watch here show in your YouTube history and resume where you stopped on your other devices", name),
                             pill("web-out", Some("unlink"), "Disconnect", cx).on_click(|_, _, cx| crate::ui::app::disconnect_web(cx)),
@@ -792,6 +878,7 @@ impl SettingsPage {
 
     fn player(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
+        let caption_size = self.cap_drag.unwrap_or(s.caption_size);
         card(cx)
             .child(row("Theater mode", "Use the wider player layout when opening a video", switch("theater-mode", s.theater_mode, |s, v| s.theater_mode = v, cx), cx))
             .child(row(
@@ -804,6 +891,12 @@ impl SettingsPage {
                 "Picture-in-picture above other apps",
                 "",
                 switch("pip-always-on-top", s.pip_always_on_top, |s, v| s.pip_always_on_top = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Automatic picture-in-picture",
+                "Open picture-in-picture when you minimize the window while a video plays, and close it when you bring the window back",
+                switch("auto-pip", s.auto_pip, |s, v| s.auto_pip = v, cx),
                 cx,
             ))
             .child(row("Show video title in player", "Display the title in the upper-left corner of the player", switch("spt", s.show_player_title, |s, v| s.show_player_title = v, cx), cx))
@@ -848,7 +941,13 @@ impl SettingsPage {
             ))
             .child(row("Captions on by default", "", switch("cc", s.captions_enabled, |s, v| s.captions_enabled = v, cx), cx))
             .child(row("Caption language", "Preferred subtitle track", self.dropdown("dd-cap", crate::locale::CAPTION_LANGUAGES, s.captions_lang.clone(), |s, v| s.captions_lang = v, cx), cx))
-            .child(row("Caption size", "", self.choice("capsize", CAPTION_SIZES, s.caption_size, |s, v| s.caption_size = v, cx), cx))
+            .child(row("Caption size", "", self.caption_size_slider(caption_size, cx), cx))
+            .child(row(
+                "Caption alignment",
+                "",
+                self.choice("capalign", &CAPTION_ALIGNS.iter().map(|&(v, l)| (v.to_string(), l)).collect::<Vec<_>>(), s.caption_align.clone(), |s, v| s.caption_align = v, cx),
+                cx,
+            ))
             .child(row(
                 "Caption font",
                 "",
@@ -876,7 +975,7 @@ impl SettingsPage {
                     cx,
                 ))
             })
-            .child(row("Preview", "", caption_preview(&s), cx))
+            .child(row("Preview", "", caption_preview(&s, caption_size), cx))
             .child(row("Hide controls after", "", self.choice("hide", &[(1500u64, "1.5s"), (2500, "2.5s"), (4000, "4s"), (8000, "8s")], s.controls_hide_ms, |s, v| s.controls_hide_ms = v, cx), cx))
             .child(row("Seek bar preview thumbnails", "", switch("sbprev", s.show_storyboard, |s, v| s.show_storyboard = v, cx), cx))
             .child(row("Arrow key seek step", "", self.choice("step", &[(5.0f64, "5s"), (10.0, "10s"), (15.0, "15s"), (30.0, "30s")], s.seek_step, |s, v| s.seek_step = v, cx), cx))
@@ -1113,6 +1212,7 @@ impl SettingsPage {
             .gap_6()
             .child(
                 card(cx)
+                    .child(row("Hide Home feed", "Keep recommendations off Home until you select a category", switch("hhf", s.hide_home_feed, |s, v| s.hide_home_feed = v, cx), cx))
                     .child(row("Hide Shorts", "", switch("hs", s.hide_shorts, |s, v| s.hide_shorts = v, cx), cx))
                     .child(row("Hide live streams", "", switch("hl", s.hide_live, |s, v| s.hide_live = v, cx), cx))
                     .child(row("Hide upcoming / premieres", "", switch("hu", s.hide_upcoming, |s, v| s.hide_upcoming = v, cx), cx))
@@ -1172,7 +1272,7 @@ impl SettingsPage {
             )
             .child(card(cx).child(row(
                 "Show hide button on video cards",
-                "A × in the top-right corner hides a video, like \"Not interested\"",
+                "A × in the top-right corner hides a video, with a moment to undo it",
                 switch("hbc", s.hide_button_on_cards, |s, v| s.hide_button_on_cards = v, cx),
                 cx,
             )))

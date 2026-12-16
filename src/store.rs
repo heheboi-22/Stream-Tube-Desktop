@@ -29,6 +29,16 @@ pub fn ui_scale_step(cur: f32, steps: i32) -> f32 {
 pub const DEFAULT_UP_NEXT_THUMBNAIL_WIDTH: u32 = 168;
 pub const UP_NEXT_THUMBNAIL_SIZES: &[(u32, &str)] = &[(128, "Small"), (DEFAULT_UP_NEXT_THUMBNAIL_WIDTH, "Medium"), (208, "Large")];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubscriptionFilter {
+    #[default]
+    All,
+    Videos,
+    Shorts,
+    Live,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -54,6 +64,9 @@ pub struct Settings {
     pub theater_mode: bool,
     pub theater_full_height: bool,
     pub pip_always_on_top: bool,
+    /// open picture-in-picture when the main window loses focus while a video plays,
+    /// and close it again when the window gets it back (like Chrome)
+    pub auto_pip: bool,
     pub default_quality: u32,
     pub codec_pref: String,
     pub default_speed: f64,
@@ -83,6 +96,7 @@ pub struct Settings {
     pub dearrow_thumbnails: bool,
     pub ryd: bool,
     // Distraction-free / content filtering
+    pub hide_home_feed: bool,
     pub hide_shorts: bool,
     pub hide_live: bool,
     pub hide_upcoming: bool,
@@ -100,9 +114,9 @@ pub struct Settings {
     pub blocked_keywords: Vec<String>,
     /// (channel_id, name)
     pub blocked_channels: Vec<(String, String)>,
-    /// (video_id, title) hidden via "Not interested"
+    /// (video_id, title) hidden from feeds
     pub hidden_videos: Vec<(String, String)>,
-    /// draw a × on video cards that hides the video, like "Not interested"
+    /// draw a × on video cards that hides the video
     pub hide_button_on_cards: bool,
     // Privacy
     pub history_enabled: bool,
@@ -110,6 +124,7 @@ pub struct Settings {
     /// look for a new version on GitHub at startup
     pub check_updates: bool,
     // Subscriptions
+    pub subscription_filter: SubscriptionFilter,
     pub feed_source: String,
     pub feed_include_shorts: bool,
     pub feed_include_live: bool,
@@ -138,6 +153,7 @@ pub struct Settings {
     /// edge around the text when there's no background:
     /// "outline-shadow", "outline", "shadow" or "none"
     pub caption_edge: String,
+    pub caption_align: String,
     pub controls_hide_ms: u64,
     pub show_storyboard: bool,
     // SponsorBlock account (private ID, used for voting)
@@ -169,6 +185,7 @@ pub struct Settings {
     /// "light" | "default" | "strong": gradient behind the player controls
     pub controls_shade: String,
     pub double_click_fullscreen: bool,
+    pub video_wheel_volume: bool,
     pub original_audio: bool,
     /// play a muted preview when the pointer rests on a thumbnail
     pub hover_preview: bool,
@@ -227,6 +244,7 @@ impl Default for Settings {
             theater_mode: false,
             theater_full_height: false,
             pip_always_on_top: false,
+            auto_pip: false,
             default_quality: 1080,
             codec_pref: "vp9".into(),
             default_speed: 1.0,
@@ -256,6 +274,7 @@ impl Default for Settings {
             dearrow_titles: false,
             dearrow_thumbnails: false,
             ryd: true,
+            hide_home_feed: false,
             hide_shorts: false,
             hide_live: false,
             hide_upcoming: false,
@@ -279,6 +298,7 @@ impl Default for Settings {
             feed_source: "full".into(),
             feed_include_shorts: false,
             feed_include_live: true,
+            subscription_filter: SubscriptionFilter::All,
             feed_group_by_day: true,
             show_player_title: false,
             eq_preset: "flat".into(),
@@ -304,6 +324,7 @@ impl Default for Settings {
             caption_bg_color: 0x000000,
             caption_bg_opacity: 75,
             caption_edge: "outline-shadow".into(),
+            caption_align: "center".into(),
             controls_hide_ms: 2500,
             show_storyboard: true,
             sb_user_id: String::new(),
@@ -327,6 +348,7 @@ impl Default for Settings {
             exit_fullscreen_at_end: true,
             controls_shade: "default".into(),
             double_click_fullscreen: true,
+            video_wheel_volume: false,
             original_audio: true,
             hover_preview: true,
         }
@@ -690,7 +712,7 @@ fn rebuild_into(old: &Connection, fresh: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn db() -> &'static Mutex<Connection> {
+pub(crate) fn db() -> &'static Mutex<Connection> {
     static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
     DB.get_or_init(|| {
         let conn = open_checked(&data_dir().join("streamtube.db"));
@@ -1697,6 +1719,13 @@ pub fn set_rating(video_id: &str, r: i8) {
 
 #[cfg(test)]
 mod settings_tests {
+    #[test]
+    fn hide_home_feed_is_opt_in() {
+        assert!(!settings_from_value(serde_json::json!({})).hide_home_feed);
+        let settings = Settings { hide_home_feed: true, ..Settings::default() };
+        assert!(settings_from_value(serde_json::to_value(settings).unwrap()).hide_home_feed);
+    }
+
     use super::*;
 
     #[test]
@@ -1770,6 +1799,14 @@ mod settings_tests {
         assert_eq!(s.blocked_keywords, vec!["spoiler".to_string()]);
         assert_eq!(s.sb_actions.get("sponsor").map(String::as_str), Some("ask"));
         assert_eq!(s.default_quality, Settings::default().default_quality);
+    }
+
+    #[test]
+    fn video_wheel_volume_is_opt_in() {
+        let old = settings_from_value(serde_json::json!({}));
+        assert!(!old.video_wheel_volume);
+        let enabled = Settings { video_wheel_volume: true, ..old };
+        assert!(settings_from_value(serde_json::to_value(enabled).unwrap()).video_wheel_volume);
     }
 
     #[test]

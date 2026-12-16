@@ -25,6 +25,10 @@ pub struct VideoItem {
     /// Only channel members can watch it (youtube.com's green "Members only" label).
     #[serde(default)]
     pub is_members_only: bool,
+    /// youtube.com's "Not interested" feedback token from this item's menu. It
+    /// is tied to the session that fetched the page, so it is never saved.
+    #[serde(skip)]
+    pub feedback_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -223,6 +227,8 @@ pub struct StreamFormat {
 #[derive(Clone, Debug, Default)]
 pub struct CaptionTrack {
     pub json3_url: Option<String>,
+    /// YouTube's native format, with the pens and positions of styled tracks.
+    pub srv3_url: Option<String>,
     pub lang: String,
     pub name: String,
     pub url: String,

@@ -8,7 +8,7 @@ pub mod pages;
 pub mod pip;
 pub mod slot;
 pub mod transcript_menu;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod topbar_drag;
 pub mod widgets;
 
@@ -224,7 +224,18 @@ pub fn toast_with_action(
     toast_with_actions(cx, text, action.into_iter().collect());
 }
 
-pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, mut actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>) {
+pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>) {
+    toast_with_actions_for(cx, text, actions, std::time::Duration::from_secs(4));
+}
+
+/// Like `toast_with_actions`, with its own lifetime: a longer one keeps an Undo
+/// reachable for as long as the hide it reverses.
+pub fn toast_with_actions_for(
+    cx: &mut App,
+    text: impl Into<SharedString>,
+    mut actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>,
+    life: std::time::Duration,
+) {
     let action = if actions.is_empty() { None } else { Some(actions.remove(0)) };
     let t = cx.default_global::<Toasts>();
     t.next += 1;
@@ -235,7 +246,7 @@ pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, mut actio
     }
     cx.refresh_windows();
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+        cx.background_executor().timer(life).await;
         let _ = cx.update(|cx| {
             cx.default_global::<Toasts>().items.retain(|x| x.id != id);
             cx.refresh_windows();

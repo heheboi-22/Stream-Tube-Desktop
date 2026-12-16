@@ -84,10 +84,32 @@ pub fn account_name() -> Option<String> {
     stored_account_name()
 }
 
+/// YouTube answered the stored browser session as signed out (its cookies expired or
+/// were rotated): it still looks connected, but history reporting no longer counts (#519).
+static EXPIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks the stored browser session as refused by YouTube until it is connected again.
+pub fn mark_expired() {
+    if has_stored_session() && !EXPIRED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        eprintln!("streamtube: YouTube refused the browser session; it needs to be connected again");
+    }
+}
+
+/// Whether YouTube refused the stored browser session (see [`mark_expired`]).
+pub fn expired() -> bool {
+    EXPIRED.load(std::sync::atomic::Ordering::SeqCst) && has_stored_session()
+}
+
+/// Whether a signed-in response says YouTube saw no signed-in account.
+pub fn logged_out(response: &Value) -> bool {
+    response.pointer("/responseContext/mainAppWebResponseContext/loggedOut").and_then(Value::as_bool) == Some(true)
+}
+
 pub fn disconnect() {
     let mut s = session().lock();
     *s = None;
     save(None);
+    EXPIRED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Stores a set of youtube.com cookies and checks they belong to a signed-in account.
@@ -101,6 +123,7 @@ fn connect(cookies: BTreeMap<String, String>, page_id: Option<String>) -> Result
     let mut s = session().lock();
     save(Some(&candidate));
     *s = Some(Arc::new(candidate));
+    EXPIRED.store(false, std::sync::atomic::Ordering::SeqCst);
     Ok(name)
 }
 

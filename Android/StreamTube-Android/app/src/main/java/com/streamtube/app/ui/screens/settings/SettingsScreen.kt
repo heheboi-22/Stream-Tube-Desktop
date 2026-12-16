@@ -18,6 +18,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -281,6 +285,13 @@ private fun contentItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
         PrefItem.Group("Filters"),
         PrefItem.Custom("Blocked keywords", s.blockedKeywords.joinToString(" ")) { BlockedKeywords(s, e) },
         PrefItem.Custom("Blocked channels", "unblock") { BlockedChannels(e) },
+        PrefItem.Action(
+            "Videos marked Not interested",
+            if (s.notInterested.isEmpty()) "None" else "${s.notInterested.size} hidden from your feeds. Tap to show them again.",
+            Icons.Outlined.RestartAlt,
+        ) {
+            if (s.notInterested.isNotEmpty()) { e.set(K.notInterested, emptySet()); e.actions.toast("Those videos can show up in your feeds again") }
+        },
     )
 }
 
@@ -425,7 +436,7 @@ private fun downloadItems(s: AppSettings, e: SettingsEnv): List<PrefItem> = list
 
 private fun privacyItems(s: AppSettings, e: SettingsEnv): List<PrefItem> = listOf(
     PrefItem.Group("Watch history"),
-    PrefItem.Toggle("Save watch history", "Watched videos and resume positions are saved on this device", "Watch history is paused", s.saveWatchHistory) { e.set(K.saveWatchHistory, it) },
+    PrefItem.Toggle("Save watch history", "Kept on this device, and in your YouTube history when signed in with the TV code", "Watch history is paused", s.saveWatchHistory) { e.set(K.saveWatchHistory, it) },
     PrefItem.Action("Clear watch history", "Removes every watched video and resume position", Icons.Outlined.DeleteOutline, destructive = true, confirm = "All watch history will be deleted. This can't be undone.") {
         e.scope.launch { e.c.library.clearHistory(); e.actions.toast("Watch history cleared") }
     },
@@ -506,35 +517,59 @@ private fun AboutHeader() {
 @Composable
 private fun UpdateStatusRow(e: SettingsEnv) {
     val state by e.c.updater.state.collectAsState()
+    UpdateStatusRow(state, onCheck = { e.c.updater.checkForUpdate(manual = true) }, onUpdate = { e.c.updater.openDialog() })
+}
+
+@Composable
+internal fun UpdateStatusRow(state: com.streamtube.app.data.update.UpdateState, onCheck: () -> Unit, onUpdate: () -> Unit) {
+    val idleText = "Check GitHub Releases for a newer APK"
+    val currentText = "You have the latest version (${BuildConfig.VERSION_NAME})"
     val subtitle = when (val st = state) {
-        com.streamtube.app.data.update.UpdateState.Idle -> "Check GitHub Releases for a newer APK"
+        com.streamtube.app.data.update.UpdateState.Idle -> idleText
         com.streamtube.app.data.update.UpdateState.Checking -> "Checking…"
-        com.streamtube.app.data.update.UpdateState.UpToDate -> "You have the latest version (${BuildConfig.VERSION_NAME})"
+        com.streamtube.app.data.update.UpdateState.UpToDate -> currentText
         is com.streamtube.app.data.update.UpdateState.Available -> "Version ${st.release.version} is available"
         is com.streamtube.app.data.update.UpdateState.Downloading -> "Downloading… ${(st.progress * 100).toInt()}%"
         is com.streamtube.app.data.update.UpdateState.ReadyToInstall -> "Version ${st.release.version} ready to install"
         is com.streamtube.app.data.update.UpdateState.Error -> st.message
     }
+    val measurer = rememberTextMeasurer()
+    val labelStyle = MaterialTheme.typography.labelLarge
+    val padding = ButtonDefaults.TextButtonContentPadding
+    val slotWidth = with(LocalDensity.current) {
+        maxOf(measurer.measure("Check", labelStyle).size.width, measurer.measure("Update", labelStyle).size.width).toDp()
+    } + padding.calculateLeftPadding(androidx.compose.ui.unit.LayoutDirection.Ltr) + padding.calculateRightPadding(androidx.compose.ui.unit.LayoutDirection.Ltr)
+    val actionSlot = Modifier.width(maxOf(ButtonDefaults.MinWidth, slotWidth))
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
             Text("Updates", style = MaterialTheme.typography.bodyLarge)
-            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val style = MaterialTheme.typography.bodyMedium
+                // Reserve only the lines the resting status needs at this width and font scale.
+                val lines = maxOf(
+                    measurer.measure(idleText, style, constraints = constraints).lineCount,
+                    measurer.measure(currentText, style, constraints = constraints).lineCount,
+                )
+                Text(subtitle, minLines = lines, style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         Spacer(Modifier.width(12.dp))
         when (val st = state) {
             is com.streamtube.app.data.update.UpdateState.Available,
             is com.streamtube.app.data.update.UpdateState.ReadyToInstall -> {
-                TextButton(onClick = { e.c.updater.openDialog() }) { Text("Update") }
+                TextButton(onClick = onUpdate, modifier = actionSlot) { Text("Update") }
             }
             com.streamtube.app.data.update.UpdateState.Checking,
             is com.streamtube.app.data.update.UpdateState.Downloading -> {
-                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                Box(actionSlot.height(48.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                }
             }
             else -> {
-                TextButton(onClick = { e.c.updater.checkForUpdate(manual = true) }) { Text("Check") }
+                TextButton(onClick = onCheck, modifier = actionSlot) { Text("Check") }
             }
         }
     }

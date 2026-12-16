@@ -253,8 +253,10 @@ class AccountRepository(private val store: SecureStore) {
         val msg = last?.message.orEmpty()
         throw IOException(
             when {
+                webAuth() == null && (msg.contains("precondition", ignoreCase = true) || (last as? InnerTube.ApiException)?.status == 400) ->
+                    "YouTube only takes chat messages from a Google sign-in on this stream. Sign in with Google to chat."
                 msg.contains("precondition", ignoreCase = true) || (last as? InnerTube.ApiException)?.status == 400 ->
-                    "YouTube didn't let this account chat here. The chat may be for members or subscribers only, or in slow mode. Try signing in again."
+                    "YouTube didn't let this account chat here. The chat may be for members or subscribers only, or in slow mode."
                 (last as? InnerTube.ApiException)?.status in 401..403 -> "Your Google sign-in expired. Sign in again to chat."
                 else -> msg.ifEmpty { "YouTube didn't accept the message" }
             }

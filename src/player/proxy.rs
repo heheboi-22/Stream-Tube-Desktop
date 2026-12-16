@@ -36,8 +36,11 @@ pub(crate) fn remember_vod_playlist(url: &str, text: Arc<str>) {
     cache.push_back((url.to_owned(), text));
 }
 
-const MAX_ENTRIES: usize = 20_000;
-const KEEP_MEDIA_ENTRIES: usize = 10_000;
+const MAX_ENTRIES: usize = 60_000;
+// Every segment of the video and audio playlists of the playing video must fit:
+// 2 × 20 000 segments of 5.33 s is about 29 h. Fewer evicted a 14 h video's first
+// playlist while its second was being rewritten, so mpv skipped those segments.
+const KEEP_MEDIA_ENTRIES: usize = 40_000;
 const MAX_HLS_ENTRIES: usize = 1_024;
 
 struct Entry {
@@ -270,43 +273,67 @@ pub fn local_pass(url: &str) -> String {
     format!("{}/p/{id}", p.base())
 }
 
-/// Serves normalized VOD captions, falling back to the original track.
-pub(super) fn local_caption(url: &str) -> String {
+const CAPTION: &str = "text/vtt";
+// Auto-generated tracks also get the repeated-line fix for rolling captions.
+const CAPTION_ASR: &str = "text/vtt; asr";
+
+/// Serves normalized VOD captions, falling back to the original track. `subrandr` says whether
+/// mpv can render YouTube's styled srv3 captions itself (`subrandr-version` is set).
+pub(super) fn local_caption(track: &crate::api::types::CaptionTrack, subrandr: bool) -> String {
+    let url = &track.url;
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return url.to_string();
     }
     let Some(p) = proxy() else { return url.to_string() };
-    let id = register(p, url, None, "text/vtt");
-    format!("{}/c/{id}.vtt", p.base())
+    let id = register(p, url, None, if track.auto { CAPTION_ASR } else { CAPTION });
+    match track.srv3_url.as_deref().filter(|_| subrandr && !track.auto) {
+        Some(srv3) => format!("{}/c/{id}.vtt?srv3={}", p.base(), register(p, srv3, None, PASS)),
+        None => format!("{}/c/{id}.vtt", p.base()),
+    }
 }
 
-// mpv can probe and reopen the same caption track; keep its ranges consistent.
-fn caption_body(id: u64, url: &str) -> Option<Arc<[u8]>> {
-    type CaptionCache = VecDeque<(u64, Arc<[u8]>)>;
-    static CACHE: Mutex<CaptionCache> = Mutex::new(VecDeque::new());
+/// Render a caption track for mpv. Styled tracks are served as their srv3 version when mpv
+/// renders it through subrandr (it sniffs the content, so the `.vtt` URL does not matter).
+/// Everything else is normalized WebVTT. The flag is false when a wanted srv3 version could not
+/// be fetched, so the plain fallback is not cached in its place.
+fn render_caption(raw: &str, auto: bool, srv3_url: Option<&str>) -> Option<(String, &'static str, bool)> {
+    let Some(url) = srv3_url.filter(|_| super::captions::is_styled(raw)) else {
+        return Some((super::captions::render_webvtt(raw, auto)?, "text/vtt", true));
+    };
+    match crate::api::http::get_text(url).ok().filter(|srv3| srv3.contains("<timedtext")) {
+        Some(srv3) => Some((srv3, "application/xml", true)),
+        None => Some((super::captions::render_webvtt(raw, auto)?, "text/vtt", false)),
+    }
+}
+
+type CaptionBody = (Arc<[u8]>, &'static str);
+
+// mpv can probe and reopen the same caption track; keep its ranges consistent. `key` is the
+// caption path, which names the track and its srv3 variant.
+fn caption_body(key: &str, url: &str, auto: bool, srv3_url: Option<&str>) -> Option<CaptionBody> {
+    static CACHE: Mutex<VecDeque<(String, CaptionBody)>> = Mutex::new(VecDeque::new());
     const MAX_CACHE: usize = 32 * 1024 * 1024;
-    if let Some(body) = CACHE.lock().iter().find(|(key, _)| *key == id).map(|(_, body)| body.clone()) {
+    if let Some(body) = CACHE.lock().iter().find(|(k, _)| k == key).map(|(_, body)| body.clone()) {
         return Some(body);
     }
     let raw = crate::api::http::get_bytes(url, &[]).ok()?;
-    let bytes = std::str::from_utf8(&raw)
+    let (bytes, mime, cache) = std::str::from_utf8(&raw)
         .ok()
-        .and_then(super::captions::render_webvtt)
-        .map(String::into_bytes)
-        .unwrap_or(raw);
-    let body: Arc<[u8]> = bytes.into();
-    if body.len() <= MAX_CACHE {
+        .and_then(|text| render_caption(text, auto, srv3_url))
+        .map_or((raw, "text/vtt", true), |(text, mime, cache)| (text.into_bytes(), mime, cache));
+    let body: CaptionBody = (bytes.into(), mime);
+    if cache && body.0.len() <= MAX_CACHE {
         let mut cache = CACHE.lock();
         // Another probe may have cached the track during the fetch.
-        if let Some(old) = cache.iter().find(|(key, _)| *key == id).map(|(_, body)| body.clone()) {
+        if let Some(old) = cache.iter().find(|(k, _)| k == key).map(|(_, body)| body.clone()) {
             return Some(old);
         }
-        let mut size = cache.iter().map(|(_, b)| b.len()).sum::<usize>() + body.len();
+        let mut size = cache.iter().map(|(_, (b, _))| b.len()).sum::<usize>() + body.0.len();
         while cache.len() >= 16 || size > MAX_CACHE {
-            let Some((_, old)) = cache.pop_front() else { break };
+            let Some((_, (old, _))) = cache.pop_front() else { break };
             size -= old.len();
         }
-        cache.push_back((id, body.clone()));
+        cache.push_back((key.to_string(), body.clone()));
     }
     Some(body)
 }
@@ -741,13 +768,11 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     if crate::perf::on() {
         eprintln!("[proxy] {method} {path} range={range:?}");
     }
-    let lookup = |rest: &str| -> Option<String> {
-        let id: u64 = rest.split(['?', '.']).next()?.parse().ok()?;
-        p.table.lock().get_url(id)
-    };
+    let id_of = |rest: &str| -> Option<u64> { rest.split(['?', '.']).next()?.parse().ok() };
+    let lookup = |rest: &str| -> Option<String> { p.table.lock().get_url(id_of(rest)?) };
+    let query = path.split_once('?').map_or("", |q| q.1);
+    let param = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')));
     if let Some(rest) = path.strip_prefix("/h/") {
-        let query = rest.split_once('?').map(|q| q.1).unwrap_or("");
-        let param = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')));
         let max = param("max").and_then(|m| m.parse().ok()).unwrap_or(0);
         let audio = param("audio").map(crate::api::http::urldecode);
         return match lookup(rest) {
@@ -756,11 +781,12 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         };
     }
     if let Some(rest) = path.strip_prefix("/c/") {
-        let id = rest.strip_suffix(".vtt").and_then(|s| s.parse::<u64>().ok());
-        let url = id.and_then(|id| p.table.lock().get_url(id));
-        return match (id, url) {
-            (Some(id), Some(url)) => match caption_body(id, &url) {
-                Some(body) => super::captions::write_http_response(&mut conn, &body, range, method == "HEAD"),
+        let caption = id_of(rest).and_then(|id| p.table.lock().get_stream(id));
+        // The srv3 version of a styled track, for an mpv that renders it (see local_caption).
+        let srv3_url = param("srv3").and_then(lookup);
+        return match caption {
+            Some((url, _, mime, _)) => match caption_body(rest, &url, mime == CAPTION_ASR, srv3_url.as_deref()) {
+                Some((body, mime)) => super::captions::write_http_response(&mut conn, &body, mime, range, method == "HEAD"),
                 // A failed normalization fetch should not disable captions.
                 None => serve_pass(&mut conn, &url, range, method == "HEAD"),
             },
@@ -1239,6 +1265,28 @@ mod live_hls_table_tests {
     }
 
     #[test]
+    fn long_vod_keeps_every_segment_of_its_video_and_audio_playlists() {
+        let p = test_proxy();
+        // a 14.5 h video: 11 068 segments of 5.33 s in each rendition
+        let playlist = |itag: u32| {
+            let mut text = String::from("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:7\n");
+            for sq in 0..11_068 {
+                text.push_str(&format!("#EXTINF:5.333333,\nhttps://rr1.googlevideo.com/videoplayback/itag/{itag}/sq/{sq}/file/seg.ts\n"));
+            }
+            text.push_str("#EXT-X-ENDLIST\n");
+            text
+        };
+        let base = "https://manifest.googlevideo.com/api/manifest/hls_playlist/";
+        let video = rewrite_playlist(&p, base, &playlist(311), 0);
+        let audio = rewrite_playlist(&p, base, &playlist(234), 0);
+        let mut table = p.table.lock();
+        for line in video.lines().chain(audio.lines()).filter(|l| l.contains("/p/")) {
+            let id: u64 = line.rsplit('/').next().and_then(|f| f.split('.').next()).and_then(|n| n.parse().ok()).unwrap();
+            assert!(table.get_url(id).is_some(), "segment {line} was evicted");
+        }
+    }
+
+    #[test]
     fn unique_segment_churn_past_eviction_limit_keeps_hls_playlists_and_bounds_table() {
         let p = test_proxy();
         let master = "https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8";
@@ -1246,10 +1294,10 @@ mod live_hls_table_tests {
         let master_id = register(&p, master, None, HLS);
         let media_id = register(&p, media, None, HLS);
 
-        // Even if every reload produces 720 brand-new unique segment URLs (50 * 720 = 36,000 > MAX_ENTRIES),
+        // Even if every reload produces 720 brand-new unique segment URLs (past MAX_ENTRIES),
         // cleanup must stay bounded and NEVER evict the active HLS playlist entries.
         let mut last_seg_id = 0;
-        for reload in 0..50usize {
+        for reload in 0..(MAX_ENTRIES / 720 + 20) {
             assert_eq!(p.table.lock().get_url(media_id).as_deref(), Some(media));
             for seg in 0..720usize {
                 let url =

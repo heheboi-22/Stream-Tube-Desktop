@@ -54,6 +54,7 @@ const BACK_CACHE_SIZE: &str = "12MiB";
 
 /// The caption margin (mpv's 720-line scale) while the controls are hidden.
 pub const CAPTION_MARGIN: u32 = 40;
+const CAPTION_SIDE_MARGIN: u32 = 48;
 
 pub struct Player {
     /// where captions sit above the bottom edge (see [`Player::set_caption_margin`])
@@ -90,6 +91,7 @@ pub struct Player {
     preloaded_until: f64,
     pub volume: f64,
     pub muted: bool,
+    pub rotation: u16,
     pub speed: f64,
     /// Frame rate of the file mpv plays, kept from the `container-fps` event so
     /// the quality readout does not query mpv on every render.
@@ -314,6 +316,7 @@ impl Player {
             preloaded_until: 0.0,
             volume: s.volume,
             muted: false,
+            rotation: 0,
             speed: s.default_speed,
             fps: 0.0,
             boost: None,
@@ -375,10 +378,11 @@ impl Player {
         self
     }
 
-    /// True while mpv is actually progressing through a video.
+    /// Keep the display awake during video, including temporary buffering.
     fn should_inhibit_idle(&self) -> bool {
         self.mpv.is_some()
             && self.video.is_some()
+            && !self.audio_only
             && !self.loading
             && !self.paused
             && !self.eof
@@ -386,18 +390,34 @@ impl Player {
     }
 
     fn sync_idle(&self, cx: &mut App) {
-        if self.in_pip || self.foreground && crate::ui::pip::handle(cx).is_none() {
-            crate::idle_inhibit::set_playing(cx, self.should_inhibit_idle());
+        if self.foreground || self.in_pip {
+            let playing = self.should_inhibit_idle();
+            crate::idle_inhibit::set_playing(
+                cx,
+                self.foreground.then_some(playing && !self.in_pip),
+                self.in_pip.then_some(playing),
+            );
         }
     }
 
     pub(crate) fn set_foreground(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.foreground && !active {
+            crate::idle_inhibit::set_playing(cx, Some(false), None);
+        }
         self.foreground = active;
         self.update_video_output(cx);
     }
 
     pub(crate) fn set_in_pip(&mut self, in_pip: bool, cx: &mut Context<Self>) {
         self.in_pip = in_pip;
+        if !in_pip {
+            // Switch the request back to the main window in the same update.
+            crate::idle_inhibit::set_playing(
+                cx,
+                self.foreground.then_some(self.should_inhibit_idle()),
+                Some(false),
+            );
+        }
         self.update_video_output(cx);
     }
 
@@ -446,14 +466,34 @@ impl Player {
         .detach();
     }
 
+    /// Live tests: the window's hidden state without the wait `set_window_hidden` has.
+    #[cfg(test)]
+    pub(crate) fn hide_window_now(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        self.hide_generation = self.hide_generation.wrapping_add(1);
+        self.window_hidden = hidden;
+        self.update_video_output(cx);
+    }
+
+    /// Live tests: whether a picture is ready to paint.
+    #[cfg(test)]
+    pub(crate) fn has_frame(&self) -> bool {
+        self.frame.is_some()
+    }
+
     fn update_video_output(&mut self, cx: &mut Context<Self>) {
         let visible = self.video_visible();
         if let Some(mpv) = &self.mpv {
             mpv.set("vid", if visible && !self.audio_only { "auto" } else { "no" });
         }
         if !visible {
-            if let Some(frame) = self.frame.take() {
-                cx.drop_image(frame, None);
+            // A minimized window keeps its last picture: when it comes back, that shows
+            // while mpv reopens the video track, instead of a black frame (#586). A
+            // background tab lets go of it (there can be several).
+            let keep_last = self.foreground && self.window_hidden && !self.audio_only;
+            if !keep_last {
+                if let Some(frame) = self.frame.take() {
+                    cx.drop_image(frame, None);
+                }
             }
             #[cfg(target_os = "linux")]
             {
@@ -841,7 +881,7 @@ impl Player {
                     cx.notify();
                 }
             }
-            MpvEvent::Shutdown => {}
+            MpvEvent::Shutdown => self.mpv = None,
         }
         if tracked {
             self.sync_idle(cx);
@@ -1256,6 +1296,7 @@ impl Player {
     }
 
     pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
+        self.rotation = rotation_for_video(self.video.as_ref().map(|current| current.id.as_str()), &video.id, self.rotation);
         self.remember_played(&video);
         self.autoplay_next = None;
         self.playback_timing = std::env::var_os("STREAMTUBE_PLAYBACK_TIMING").map(|_| ("open", Instant::now()));
@@ -1595,7 +1636,7 @@ impl Player {
             return;
         };
         let was_paused = self.paused;
-        let mut opts = vec![format!("speed={}", self.speed)];
+        let mut opts = vec![format!("speed={}", self.speed), format!("video-rotate={}", self.rotation)];
         if self.recovering_picture {
             opts.push("hwdec=no".into());
         } else if info.hls_only && !info.is_live {
@@ -1655,10 +1696,11 @@ impl Player {
     fn apply_caption_style(&self) {
         let Some(mpv) = &self.mpv else { return };
         let s = store::settings_snapshot();
-        mpv.set("sub-font-size", &s.caption_size.to_string());
+        mpv.set("sub-font-size", &s.caption_size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX).to_string());
         mpv.set("sub-font", caption_font(&s.caption_font));
         mpv.set("sub-bold", "no");
         mpv.set("sub-margin-y", &self.caption_margin.get().to_string());
+        self.apply_caption_align(&s.caption_align);
         mpv.set("sub-color", &mpv_color(s.caption_color, s.caption_opacity));
         if s.caption_background {
             mpv.set("sub-border-style", "background-box");
@@ -1683,6 +1725,27 @@ impl Player {
     /// Re-applies the caption look after a caption setting changed.
     pub fn restyle_captions(&self) {
         self.apply_caption_style();
+    }
+
+    /// Moves the captions to one side (or the middle) right away, without saving.
+    pub fn set_caption_align_live(&self, key: &str) {
+        self.apply_caption_align(key);
+    }
+
+    fn apply_caption_align(&self, key: &str) {
+        let Some(mpv) = &self.mpv else { return };
+        // mpv's own side margin, read once before it is ever changed
+        static MARGIN_X: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let default_margin = MARGIN_X.get_or_init(|| mpv.get_string("sub-margin-x").unwrap_or_else(|| "25".into()));
+        let (align, side) = caption_align_x(key);
+        mpv.set("sub-align-x", align);
+        mpv.set("sub-margin-x", &side.map_or_else(|| default_margin.clone(), |m| m.to_string()));
+    }
+
+    pub fn set_caption_size_live(&self, size: u32) {
+        if let Some(mpv) = &self.mpv {
+            mpv.set("sub-font-size", &size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX).to_string());
+        }
     }
 
     /// Re-applies settings that affect the current playback.
@@ -1727,7 +1790,8 @@ impl Player {
         let _ = mpv.command(&["sub-remove"]);
         if let Some(c) = self.caption.and_then(|i| info.captions.get(i)) {
             let url = if !info.is_live {
-                crate::player::proxy::local_caption(&c.url)
+                // mpv 0.42+ built with subrandr renders YouTube's styled srv3 captions; others get plain text.
+                crate::player::proxy::local_caption(c, mpv.get_string("subrandr-version").is_some())
             } else if crate::store::proxy_setting().is_some() {
                 crate::player::proxy::local_pass(&c.url)
             } else {
@@ -2190,6 +2254,12 @@ impl Player {
     }
 
     pub fn set_speed(&mut self, s: f64) {
+        self.set_speed_live(s);
+        self.save_speed();
+    }
+
+    /// Applies a speed without saving it: the slider calls this on every move.
+    pub(super) fn set_speed_live(&mut self, s: f64) {
         let s = (s * 100.0).round() / 100.0;
         let s = s.clamp(0.1, 5.0);
         self.boost = None;
@@ -2197,13 +2267,17 @@ impl Player {
         if let Some(m) = &self.mpv {
             m.set_f64("speed", s);
         }
+    }
+
+    /// Remembers the current speed as the last one and for the channel.
+    pub(super) fn save_speed(&self) {
         let settings = store::settings_snapshot();
         if settings.remember_speed {
-            store::update_settings(|st| st.last_speed = Some(s));
+            store::update_settings(|st| st.last_speed = Some(self.speed));
         }
         if settings.remember_speed_per_channel {
             if let Some(c) = &self.channel_id {
-                store::set_channel_speed(c, s);
+                store::set_channel_speed(c, self.speed);
             }
         }
     }
@@ -2296,6 +2370,13 @@ impl Player {
         let steps = self.speed / 0.25;
         let next = if increase { steps.floor() + 1.0 } else { steps.ceil() - 1.0 };
         self.set_speed(next * 0.25);
+    }
+
+    pub fn set_rotation(&mut self, degrees: u16) {
+        self.rotation = degrees;
+        if let Some(mpv) = &self.mpv {
+            mpv.set("video-rotate", &degrees.to_string());
+        }
     }
 
     pub fn set_loop(&mut self, l: bool) {
@@ -2853,7 +2934,24 @@ pub fn pick_caption(info: &StreamInfo, pref: &str) -> Option<usize> {
 /// the nearest match when one isn't installed.
 /// Caption looks offered in Settings and in the player's Subtitles/CC options, as (value, label).
 pub const CAPTION_FONTS: &[(&str, &str)] = &[("sans", "Sans-serif"), ("serif", "Serif"), ("mono", "Monospace"), ("casual", "Casual")];
-pub const CAPTION_SIZES: &[(u32, &str)] = &[(30, "Small"), (40, "Medium"), (52, "Large"), (64, "Extra large")];
+pub const CAPTION_SIZE_MIN: u32 = 22;
+pub const CAPTION_SIZE_MAX: u32 = 64;
+const CAPTION_SIZE_REFERENCE: u32 = 40;
+
+pub fn caption_size_at(frac: f32) -> u32 {
+    let span = (CAPTION_SIZE_MAX - CAPTION_SIZE_MIN) as f32;
+    CAPTION_SIZE_MIN + (frac.clamp(0.0, 1.0) * span).round() as u32
+}
+
+pub fn caption_size_frac(size: u32) -> f32 {
+    let size = size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX);
+    (size - CAPTION_SIZE_MIN) as f32 / (CAPTION_SIZE_MAX - CAPTION_SIZE_MIN) as f32
+}
+
+pub fn caption_size_percent(size: u32) -> u32 {
+    let size = size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX);
+    (size as f32 * 100.0 / CAPTION_SIZE_REFERENCE as f32).round() as u32
+}
 pub const CAPTION_COLORS: &[(u32, &str)] = &[
     (0xFFFFFF, "White"),
     (0xFFFF00, "Yellow"),
@@ -2866,6 +2964,36 @@ pub const CAPTION_COLORS: &[(u32, &str)] = &[
 ];
 pub const CAPTION_OPACITIES: &[(u32, &str)] = &[(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
 pub const CAPTION_EDGES: &[(&str, &str)] = &[("outline-shadow", "Outline and shadow"), ("outline", "Outline"), ("shadow", "Drop shadow"), ("none", "None")];
+pub const CAPTION_ALIGNS: &[(&str, &str)] = &[("left", "Left"), ("center", "Center"), ("right", "Right")];
+
+/// The three places of the alignment slider: its left third, middle third and right third.
+pub fn caption_align_at(frac: f32) -> &'static str {
+    let frac = frac.clamp(0.0, 1.0);
+    if frac < 1.0 / 3.0 {
+        "left"
+    } else if frac > 2.0 / 3.0 {
+        "right"
+    } else {
+        "center"
+    }
+}
+
+/// Where the slider's knob sits for a saved alignment (unknown values read as the middle).
+pub fn caption_align_frac(key: &str) -> f32 {
+    match key {
+        "left" => 0.0,
+        "right" => 1.0,
+        _ => 0.5,
+    }
+}
+
+fn caption_align_x(key: &str) -> (&'static str, Option<u32>) {
+    match key {
+        "left" => ("left", Some(CAPTION_SIDE_MARGIN)),
+        "right" => ("right", Some(CAPTION_SIDE_MARGIN)),
+        _ => ("center", None),
+    }
+}
 
 pub fn caption_font(key: &str) -> &'static str {
     if cfg!(windows) {
@@ -2982,6 +3110,22 @@ mod ab_repeat_tests {
     }
 }
 
+fn rotation_for_video(current_id: Option<&str>, next_id: &str, rotation: u16) -> u16 {
+    if current_id == Some(next_id) { rotation } else { 0 }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::rotation_for_video;
+
+    #[test]
+    fn rotation_belongs_to_the_current_video() {
+        assert_eq!(rotation_for_video(Some("a"), "a", 270), 270);
+        assert_eq!(rotation_for_video(Some("a"), "b", 270), 0);
+        assert_eq!(rotation_for_video(None, "b", 270), 0);
+    }
+}
+
 #[cfg(test)]
 mod playback_end_tests {
     #[::core::prelude::v1::test]
@@ -3020,9 +3164,9 @@ mod caption_tests {
         let info = StreamInfo {
             original_language: Some("ja".into()),
             captions: vec![
-                CaptionTrack { lang: "en".into(), name: "English".into(), url: String::new(), json3_url: None, auto: false },
-                CaptionTrack { lang: "ja".into(), name: "Japanese (auto-generated)".into(), url: String::new(), json3_url: None, auto: true },
-                CaptionTrack { lang: "ja".into(), name: "Japanese".into(), url: String::new(), json3_url: None, auto: false },
+                CaptionTrack { lang: "en".into(), name: "English".into(), auto: false, ..Default::default() },
+                CaptionTrack { lang: "ja".into(), name: "Japanese (auto-generated)".into(), auto: true, ..Default::default() },
+                CaptionTrack { lang: "ja".into(), name: "Japanese".into(), auto: false, ..Default::default() },
             ],
             ..Default::default()
         };
@@ -3036,8 +3180,8 @@ mod caption_tests {
             title: "Ev Genci Nedir? Gençler Neden Çalışmıyor?".into(),
             description: "Bu bölümde yeni neslin sorunlarını konuşuyoruz. https://instagram.com/test".into(),
             captions: vec![
-                CaptionTrack { lang: "en".into(), name: "English (auto-generated)".into(), url: String::new(), json3_url: None, auto: true },
-                CaptionTrack { lang: "tr".into(), name: "Turkish".into(), url: String::new(), json3_url: None, auto: false },
+                CaptionTrack { lang: "en".into(), name: "English (auto-generated)".into(), auto: true, ..Default::default() },
+                CaptionTrack { lang: "tr".into(), name: "Turkish".into(), auto: false, ..Default::default() },
             ],
             ..Default::default()
         };
@@ -3048,8 +3192,8 @@ mod caption_tests {
             title: "How Rockets Work and Why They Don't Fall".into(),
             description: "In this video we explain how orbital mechanics work for beginners.".into(),
             captions: vec![
-                CaptionTrack { lang: "en".into(), name: "English (auto-generated)".into(), url: String::new(), json3_url: None, auto: true },
-                CaptionTrack { lang: "tr".into(), name: "Turkish".into(), url: String::new(), json3_url: None, auto: false },
+                CaptionTrack { lang: "en".into(), name: "English (auto-generated)".into(), auto: true, ..Default::default() },
+                CaptionTrack { lang: "tr".into(), name: "Turkish".into(), auto: false, ..Default::default() },
             ],
             ..Default::default()
         };
@@ -3231,5 +3375,102 @@ mod queue_extend_tests {
         assert_eq!((q[0].id.as_str(), q[1].id.as_str(), q[2].id.as_str()), ("v0", "v1", "v2"));
         let unique: std::collections::HashSet<&str> = q.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(unique.len(), 250);
+    }
+}
+
+#[cfg(test)]
+mod caption_size_tests {
+    use super::{CAPTION_SIZE_MAX, CAPTION_SIZE_MIN, caption_size_at, caption_size_frac, caption_size_percent};
+
+    #[test]
+    fn the_ends_of_the_slider_are_the_limits() {
+        assert_eq!(caption_size_at(0.0), CAPTION_SIZE_MIN);
+        assert_eq!(caption_size_at(1.0), CAPTION_SIZE_MAX);
+        assert_eq!(caption_size_at(-3.0), CAPTION_SIZE_MIN);
+        assert_eq!(caption_size_at(7.0), CAPTION_SIZE_MAX);
+    }
+
+    #[test]
+    fn the_smallest_size_is_a_quarter_below_the_old_small() {
+        assert!((CAPTION_SIZE_MIN as f32 - 30.0 * 0.75).abs() <= 0.5);
+        assert_eq!(CAPTION_SIZE_MAX, 64);
+    }
+
+    #[test]
+    fn every_size_survives_a_round_trip() {
+        for size in CAPTION_SIZE_MIN..=CAPTION_SIZE_MAX {
+            assert_eq!(caption_size_at(caption_size_frac(size)), size);
+        }
+    }
+
+    #[test]
+    fn the_old_presets_stay_inside_the_range() {
+        for size in [30, 40, 52, 64] {
+            assert_eq!(caption_size_at(caption_size_frac(size)), size);
+        }
+    }
+
+    #[test]
+    fn saved_sizes_outside_the_range_are_clamped() {
+        assert_eq!(caption_size_frac(5), 0.0);
+        assert_eq!(caption_size_frac(500), 1.0);
+    }
+
+    #[test]
+    fn the_default_size_reads_as_a_hundred_percent() {
+        assert_eq!(caption_size_percent(40), 100);
+        assert_eq!(caption_size_percent(CAPTION_SIZE_MAX), 160);
+    }
+}
+
+#[cfg(test)]
+mod caption_align_tests {
+    use super::{CAPTION_ALIGNS, CAPTION_SIDE_MARGIN, caption_align_at, caption_align_frac, caption_align_x};
+    use crate::store::Settings;
+
+    #[test]
+    fn the_sides_get_a_margin_and_the_middle_keeps_the_default() {
+        assert_eq!(caption_align_x("left"), ("left", Some(CAPTION_SIDE_MARGIN)));
+        assert_eq!(caption_align_x("right"), ("right", Some(CAPTION_SIDE_MARGIN)));
+        assert_eq!(caption_align_x("center"), ("center", None));
+    }
+
+    #[test]
+    fn unknown_values_fall_back_to_the_middle() {
+        assert_eq!(caption_align_x(""), ("center", None));
+        assert_eq!(caption_align_x("top"), ("center", None));
+    }
+
+    #[test]
+    fn every_listed_position_maps_to_itself() {
+        for (key, _) in CAPTION_ALIGNS {
+            assert_eq!(caption_align_x(key).0, *key);
+        }
+    }
+
+    #[test]
+    fn the_slider_has_three_equal_places() {
+        assert_eq!(caption_align_at(0.0), "left");
+        assert_eq!(caption_align_at(0.3), "left");
+        assert_eq!(caption_align_at(0.5), "center");
+        assert_eq!(caption_align_at(0.7), "right");
+        assert_eq!(caption_align_at(1.0), "right");
+        assert_eq!(caption_align_at(-2.0), "left");
+        assert_eq!(caption_align_at(9.0), "right");
+    }
+
+    #[test]
+    fn the_knob_snaps_to_the_place_it_is_in() {
+        for (key, _) in CAPTION_ALIGNS {
+            assert_eq!(caption_align_at(caption_align_frac(key)), *key);
+        }
+        assert_eq!(caption_align_frac("top"), 0.5);
+    }
+
+    #[test]
+    fn captions_start_centered_and_old_settings_files_read_as_centered() {
+        assert_eq!(Settings::default().caption_align, "center");
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.caption_align, "center");
     }
 }

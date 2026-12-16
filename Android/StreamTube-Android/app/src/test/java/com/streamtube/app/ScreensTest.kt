@@ -3,6 +3,8 @@ package com.streamtube.app
 import androidx.compose.ui.test.hasClickAction
 import android.net.Uri
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -10,6 +12,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.SemanticsNodeInteractionsProvider
 import androidx.compose.ui.test.hasContentDescription
@@ -43,6 +47,8 @@ import com.streamtube.app.ui.screens.library.LibraryScreen
 import com.streamtube.app.ui.screens.library.LocalPlaylistScreen
 import com.streamtube.app.ui.screens.playlist.PlaylistScreen
 import com.streamtube.app.ui.screens.search.SearchScreen
+import com.streamtube.app.data.update.UpdateState
+import com.streamtube.app.ui.screens.settings.UpdateStatusRow
 import com.streamtube.app.ui.screens.settings.SettingsScreen
 import com.streamtube.app.ui.theme.StreamTubeTheme
 import kotlinx.coroutines.flow.emptyFlow
@@ -125,6 +131,25 @@ class ScreensTest {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { content() }
             }
         }
+    }
+
+    @Test fun checkingForUpdatesDoesNotMoveTheNextSetting() {
+        val status = mutableStateOf<UpdateState>(UpdateState.UpToDate)
+        compose.setContent {
+            MaterialTheme {
+                Column(Modifier.width(320.dp)) {
+                    UpdateStatusRow(status.value, onCheck = { status.value = UpdateState.Checking }, onUpdate = {})
+                    androidx.compose.material3.Text("Next setting")
+                }
+            }
+        }
+        fun nextTop() = compose.onNode(hasText("Next setting")).fetchSemanticsNode().boundsInRoot.top
+        val before = nextTop()
+        compose.onNode(hasText("Check")).performClick()
+        compose.onNode(hasText("Checking…")).assertExists()
+        org.junit.Assert.assertEquals(before, nextTop(), 0.5f)
+        compose.runOnIdle { status.value = UpdateState.UpToDate }
+        org.junit.Assert.assertEquals(before, nextTop(), 0.5f)
     }
 
     private fun shot(name: String) {
@@ -263,6 +288,24 @@ class ScreensTest {
         host { DownloadsScreen() }
         settle()
         shot("downloads")
+    }
+
+    @Test fun searchFromKeyboardShowsResults() {
+        host { SearchScreen(null) }
+        val input = compose.onNode(hasSetTextAction())
+        input.performTextInput("jojolion")
+        input.performImeAction()
+        compose.onNode(hasContentDescription("Search filters")).assertExists()
+    }
+
+    @Test fun searchFromSuggestionKeepsSelectedQuery() {
+        runBlocking { c.library.addSearch("jojolion ending") }
+        host { SearchScreen(null) }
+        val input = compose.onNode(hasSetTextAction())
+        input.performTextInput("jojo")
+        compose.onNode(hasText("jojolion ending")).performClick()
+        compose.onNode(hasContentDescription("Search filters")).assertExists()
+        compose.onNode(hasSetTextAction() and hasText("jojolion ending")).assertExists()
     }
 
     @Test fun searchLive() {

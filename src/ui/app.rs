@@ -249,9 +249,39 @@ pub fn navigate(route: Route, window: &mut Window, cx: &mut App) {
         open_in_new_tab(route, false, window, cx);
         return;
     }
+    navigate_in_current_tab(route, window, cx);
+}
+
+pub(crate) fn navigate_in_current_tab(route: Route, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.go(route, window, cx));
     }
+}
+
+/// Back to the full player of `player` (the mini player's or picture-in-picture's
+/// expand): in the tab that plays it, when that is another tab, instead of opening
+/// its video again in the current one, which left two tabs with the same video (#584).
+pub(crate) fn return_to_player_tab(route: Route, player: &Entity<Player>, window: &mut Window, cx: &mut App) {
+    let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) else { return };
+    let video = match &route {
+        Route::Watch { id, .. } => Some(id.clone()),
+        Route::Shorts(id) => id.clone(),
+        _ => None,
+    };
+    app.update(cx, |a, cx| {
+        let owns = |t: &Tab| t.player.as_ref() == Some(player) || video.as_ref().is_some_and(|v| matches!(&t.route, Route::Watch { id, .. } if id == v));
+        let current_owns = a.tabs.get(a.active_tab).and_then(|t| t.player.as_ref()) == Some(player)
+            || video.as_ref().is_some_and(|v| matches!(&a.route, Route::Watch { id, .. } if id == v));
+        if !current_owns {
+            if let Some(i) = (0..a.tabs.len()).find(|&i| i != a.active_tab && owns(&a.tabs[i])) {
+                a.switch_tab(i, window, cx);
+                if a.route == route || video.as_ref().is_some_and(|v| matches!(&a.route, Route::Watch { id, .. } if id == v)) {
+                    return;
+                }
+            }
+        }
+        a.go(route, window, cx);
+    });
 }
 
 /// Opens a page in a new tab, in the background unless `switch` is set.
@@ -927,6 +957,310 @@ mod tab_playback_smoke {
     }
 }
 
+#[cfg(all(test, windows))]
+mod watch_page_live {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    /// Opens the app off screen with a test profile, runs `body`, and returns its result.
+    pub(super) fn run_app(size: Size<Pixels>, setup: impl FnOnce(&mut store::Settings), body: impl AsyncFnOnce(AnyWindowHandle, Entity<AppView>, &mut AsyncApp) -> anyhow::Result<()> + 'static) {
+        assert!(std::env::var_os("STREAMTUBE_DATA_DIR").is_some(), "use a dedicated test profile");
+        crate::store::init();
+        crate::store::update_settings(|s| {
+            s.volume = 0.;
+            s.sponsorblock = false;
+            s.check_updates = false;
+            s.default_quality = 360;
+            setup(s);
+        });
+        let result = Rc::new(RefCell::new(Err(anyhow::anyhow!("test did not finish"))));
+        let finished = result.clone();
+        gpui_kit::application().with_assets(crate::assets::Assets).run(move |cx| {
+            gpui_kit::init(cx);
+            crate::ui::apply_theme(None, cx);
+            crate::player::preview::init(cx);
+            crate::player::controller::init(cx);
+            let (window, app) = gpui_kit::open_window(WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(-10000.), px(-10000.)), size))),
+                show: true, focus: false, ..Default::default()
+            }, cx, |window, cx| cx.new(|cx| AppView::new(window, cx))).unwrap();
+            cx.spawn(async move |cx| {
+                let r = body(window, app, cx).await;
+                let _ = cx.update(|cx| { *finished.borrow_mut() = r; cx.quit(); });
+            }).detach();
+        });
+        result.borrow_mut().as_mut().unwrap();
+    }
+
+    /// #586: a window minimized long enough to stop decoding keeps its last picture,
+    /// and video comes back when it is restored.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn a_restored_window_shows_its_last_picture_while_video_resumes() {
+        run_app(size(px(1280.), px(800.)), |s| s.background_play = true, async move |window, app, cx| {
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: Some(5.) }, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            let mut frames = false;
+            for _ in 0..150 {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                if cx.update(|cx| p.read(cx).has_frame() && p.read(cx).time > 6.) { frames = true; break; }
+            }
+            anyhow::ensure!(frames, "no picture before minimizing");
+            cx.update(|cx| p.update(cx, |p, cx| p.hide_window_now(true, cx)));
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let (vid, kept, t0) = cx.update(|cx| (p.read(cx).mpv().and_then(|m| m.get_string("vid")), p.read(cx).has_frame(), p.read(cx).time));
+            anyhow::ensure!(vid.as_deref() == Some("no"), "video decoding did not stop while hidden: vid={vid:?}");
+            anyhow::ensure!(kept, "the last picture was dropped while hidden");
+            let before = cx.update(|cx| p.read(cx).mpv().map(|m| m.presented_frames()).unwrap_or(0));
+            cx.update(|cx| p.update(cx, |p, cx| p.hide_window_now(false, cx)));
+            anyhow::ensure!(cx.update(|cx| p.read(cx).has_frame()), "no picture to show right after restoring");
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let (now, time) = cx.update(|cx| (p.read(cx).mpv().map(|m| m.presented_frames()).unwrap_or(0), p.read(cx).time));
+                if now > before + 5 && time > t0 {
+                    eprintln!("video back after restore: {} new frames", now - before);
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("video did not come back after restoring")
+        });
+    }
+
+    fn expand_from_another_tab(independent: bool) {
+        run_app(size(px(1280.), px(800.)), move |s| s.independent_tab_playback = independent, async move |window, app, cx| {
+            let watch = Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: Some(5.) };
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(watch.clone(), w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                if cx.update(|cx| p.read(cx).time > 5.5) { break; }
+            }
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.new_tab(Route::Home, true, w, cx)))?;
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            // the mini player's expand
+            window.update(cx, |_, w, cx| super::return_to_player_tab(watch.clone(), &p, w, cx))?;
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            cx.update(|cx| {
+                let a = app.read(cx);
+                anyhow::ensure!(a.tabs.len() == 2, "expected two tabs, got {}", a.tabs.len());
+                anyhow::ensure!(a.active_tab == 0, "did not go back to the video's tab (active {})", a.active_tab);
+                anyhow::ensure!(matches!(&a.route, Route::Watch { id, .. } if id == "dQw4w9WgXcQ"), "the video's tab shows {:?}", a.route);
+                anyhow::ensure!(a.tabs[1].route == Route::Home, "the other tab was overwritten with {:?}", a.tabs[1].route);
+                Ok(())
+            })
+        });
+    }
+
+    /// #584: expanding the mini player goes back to the tab that plays it.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn expanding_the_mini_player_returns_to_its_tab() {
+        expand_from_another_tab(false);
+    }
+
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn expanding_the_mini_player_returns_to_its_tab_with_independent_playback() {
+        expand_from_another_tab(true);
+    }
+
+    fn history_count() -> i64 {
+        store::db().lock().query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0)).unwrap_or(-1)
+    }
+
+    /// #503: confirming "Clear all watch history" (its action refreshes every page)
+    /// clears it without closing the app.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window"]
+    fn clearing_the_watch_history_from_its_dialog_keeps_the_app_running() {
+        run_app(size(px(1280.), px(800.)), |_| {}, async move |window, app, cx| {
+            store::history_add(&crate::api::types::VideoItem { id: "dQw4w9WgXcQ".into(), title: "test".into(), ..Default::default() });
+            anyhow::ensure!(history_count() > 0, "could not add a history entry");
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::History, w, cx)))?;
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            window.update(cx, |_, w, cx| {
+                super::confirm("Clear watch history?", "", "Clear", w, cx, |_, cx| {
+                    store::history_clear();
+                    super::refresh_all_pages(cx);
+                })
+            })?;
+            // the button, inside the app view's update, as a click runs it
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.confirm_dialog(w, cx)))?;
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            anyhow::ensure!(history_count() == 0, "the watch history is still there");
+            Ok(())
+        });
+    }
+
+    #[cfg(windows)]
+    fn hwnd_state(window: &Window) -> Option<(bool, bool)> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsWindowVisible(hwnd: isize) -> i32;
+            fn IsIconic(hwnd: isize) -> i32;
+        }
+        let RawWindowHandle::Win32(h) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
+        let hwnd = h.hwnd.get();
+        Some(unsafe { (IsWindowVisible(hwnd) != 0, IsIconic(hwnd) != 0) })
+    }
+
+    /// #308: the picture-in-picture window stays on screen when the main window is
+    /// minimized (as automatic picture-in-picture expects).
+    #[::core::prelude::v1::test]
+    #[ignore = "starts native windows and plays a public YouTube video"]
+    fn picture_in_picture_stays_when_the_main_window_is_minimized() {
+        run_app(size(px(1280.), px(800.)), |s| { s.background_play = true; s.auto_pip = false; }, async move |window, app, cx| {
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: Some(5.) }, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                if cx.update(|cx| p.read(cx).time > 5.5) { break; }
+            }
+            cx.update(|cx| crate::ui::pip::open(cx));
+            cx.background_executor().timer(Duration::from_millis(800)).await;
+            let pip = cx.update(|cx| crate::ui::pip::handle(cx)).ok_or_else(|| anyhow::anyhow!("no picture-in-picture window"))?;
+            window.update(cx, |_, w, _| w.minimize_window())?;
+            cx.background_executor().timer(Duration::from_millis(1200)).await;
+            let main = window.update(cx, |_, w, _| hwnd_state(w))?;
+            let state = pip.update(cx, |_, w, _| hwnd_state(w))?;
+            eprintln!("main (visible, minimized) {main:?}, picture-in-picture {state:?}");
+            anyhow::ensure!(main.is_some_and(|m| m.1), "the main window did not minimize");
+            anyhow::ensure!(state == Some((true, false)), "picture-in-picture went away with the main window: {state:?}");
+            Ok(())
+        });
+    }
+
+    /// #574: a very long query stays inside the search box: the window's buttons
+    /// keep their place at the right edge.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window"]
+    fn a_long_search_query_stays_inside_the_search_box() {
+        run_app(size(px(1100.), px(700.)), |_| {}, async move |window, app, cx| {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            let close_right = |cx: &mut AsyncApp| -> anyhow::Result<(Pixels, Pixels)> {
+                window.update(cx, |_, w, _| w.refresh())?;
+                let viewport = window.update(cx, |_, w, _| w.viewport_size())?;
+                let close = CONTROL_RECTS.with(|r| {
+                    let r = r.borrow();
+                    r.0.iter().chain(r.1.iter()).filter(|(a, _)| *a == WindowControlArea::Close).map(|(_, b)| b.right()).fold(px(0.), |a, b| a.max(b))
+                });
+                Ok((close, viewport.width))
+            };
+            let (before, width) = close_right(cx)?;
+            let long = "a very long search query that keeps going ".repeat(12);
+            window.update(cx, |_, w, cx| app.update(cx, |a, cx| a.search.update(cx, |s, cx| s.set_value(long.clone(), w, cx))))?;
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            let (after, _) = close_right(cx)?;
+            eprintln!("close button right edge: {before:?} -> {after:?} (window {width:?})");
+            anyhow::ensure!(before > px(0.), "no close button found");
+            anyhow::ensure!(after <= width + px(1.) && (after - before).abs() < px(1.), "the long query pushed the window buttons from {before:?} to {after:?}");
+            Ok(())
+        });
+    }
+
+    /// #310: at 2x the sound keeps playing (audio track on, not muted, its clock moving).
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn sound_keeps_playing_at_double_speed() {
+        run_app(size(px(1280.), px(800.)), |s| s.volume = 40., async move |window, app, cx| {
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: Some(20.) }, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                if cx.update(|cx| p.read(cx).time > 20.5) { break; }
+            }
+            cx.update(|cx| p.update(cx, |p, _| p.set_speed(2.0)));
+            let audio = |cx: &mut AsyncApp| cx.update(|cx| p.read(cx).mpv().map(|m| (m.get_string("aid"), m.get_string("mute"), m.get_f64("audio-pts"), m.get_f64("speed"), m.get_string("current-ao"))));
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let a = audio(cx).ok_or_else(|| anyhow::anyhow!("no player"))?;
+            cx.background_executor().timer(Duration::from_millis(2000)).await;
+            let b = audio(cx).ok_or_else(|| anyhow::anyhow!("no player"))?;
+            eprintln!("at 2x: {a:?} -> {b:?}");
+            anyhow::ensure!(b.3 == Some(2.0), "speed is {:?}", b.3);
+            anyhow::ensure!(b.0.as_deref().is_some_and(|aid| aid != "no"), "the audio track was turned off: {:?}", b.0);
+            anyhow::ensure!(b.1.as_deref() == Some("no"), "muted at 2x");
+            let moved = b.2.zip(a.2).map(|(b, a)| b - a).unwrap_or(0.);
+            anyhow::ensure!(moved > 3.0, "the audio clock moved {moved:.2}s in 2s at 2x");
+            Ok(())
+        });
+    }
+
+    /// #505: in one column the comments fold into a card, so scrolling down loads
+    /// more of Up Next instead of more comments.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and opens a public YouTube video"]
+    fn a_narrow_watch_page_keeps_up_next_above_the_comments() {
+        run_app(size(px(760.), px(800.)), |_| {}, async move |window, app, cx| {
+            // the profile may restore a bigger window: make it one column
+            window.update(cx, |_, w, _| w.resize(size(px(760.), px(800.))))?;
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: None }, w, cx)))?;
+            let page = |cx: &mut AsyncApp| cx.update(|cx| app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().ok());
+            let mut first = None;
+            for _ in 0..150 {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                let Some(pg) = page(cx) else { continue };
+                let st = cx.update(|cx| pg.read(cx).narrow_state());
+                if st.2 > 0 && st.3 > 0 { first = Some(st); break; }
+            }
+            let (narrow, open, comments, related) = first.ok_or_else(|| anyhow::anyhow!("comments and Up Next did not load"))?;
+            let viewport = window.update(cx, |_, w, _| w.viewport_size())?;
+            anyhow::ensure!(narrow && !open, "expected folded comments in one column, got narrow={narrow} open={open} (window {viewport:?})");
+            let pg = page(cx).unwrap();
+            for _ in 0..6 {
+                cx.update(|cx| pg.read(cx).scroll_to_bottom());
+                window.update(cx, |_, w, _| w.refresh())?;
+                cx.background_executor().timer(Duration::from_millis(1200)).await;
+            }
+            let (_, _, comments_after, related_after) = cx.update(|cx| pg.read(cx).narrow_state());
+            eprintln!("comments {comments} -> {comments_after}, Up Next {related} -> {related_after}");
+            anyhow::ensure!(comments_after == comments, "folded comments kept loading ({comments} -> {comments_after})");
+            anyhow::ensure!(related_after > related, "scrolling down did not load more of Up Next ({related} -> {related_after})");
+            Ok(())
+        });
+    }
+
+    /// #529: in the normal (not theater) layout the live chat is as tall as the
+    /// player, so its list scrolls and its input stays on screen.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and opens a public YouTube live stream"]
+    fn live_chat_fits_beside_the_player_and_scrolls() {
+        let id = std::env::var("STREAMTUBE_TEST_LIVE").unwrap_or_else(|_| "jfKfPfyJRdk".into());
+        run_app(size(px(1400.), px(900.)), |s| s.theater_mode = false, async move |window, app, cx| {
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: id.clone(), playlist: None, start: None }, w, cx)))?;
+            for _ in 0..200 {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                let layout = cx.update(|cx| {
+                    let page = app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().ok()?;
+                    page.read(cx).chat_layout()
+                });
+                let Some((bounds, max, n, offset)) = layout else { continue };
+                // wait for a scrollable amount of messages and a laid-out frame
+                if n < 25 || bounds.size.height <= px(0.) {
+                    eprintln!("waiting: {n} messages, list {:?}, can scroll {:?}", bounds.size, max);
+                    continue;
+                }
+                let viewport = cx.update(|cx| window.update(cx, |_, w, _| w.viewport_size()))?;
+                let max = size(max.x, max.y);
+                eprintln!("chat list {:?}, can scroll {:?}, window {:?}", bounds, max, viewport);
+                anyhow::ensure!(bounds.size.height < viewport.height, "the chat list is taller than the window: {:?}", bounds.size.height);
+                anyhow::ensure!(max.height > px(0.), "the chat list does not scroll ({n} messages)");
+                // like youtube.com: it opens on the newest messages, at the bottom
+                cx.background_executor().timer(Duration::from_millis(600)).await;
+                let offset = cx.update(|cx| app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().ok().and_then(|p| p.read(cx).chat_layout()).map(|l| (l.1.y, l.3)));
+                eprintln!("scroll position {offset:?} (first read {offset_first:?})", offset_first = offset);
+                let (max_y, y) = offset.ok_or_else(|| anyhow::anyhow!("chat went away"))?;
+                anyhow::ensure!((-y - max_y).abs() < px(40.), "the chat is not at its newest messages: at {:?} of {:?}", -y, max_y);
+                return Ok(());
+            }
+            anyhow::bail!("the live chat did not load")
+        });
+    }
+}
+
 #[derive(Clone)]
 struct SidebarData {
     key: u64,
@@ -1066,6 +1400,8 @@ pub struct AppView {
     show_suggestions: bool,
     suggestion_serial: u64,
     sel_suggestion: Option<usize>,
+    ignore_search_change: bool,
+    /// To notify the changed text is because of "up/down" key, not user input
     mini_view: Entity<PlayerView>,
     /// The player bar in music mode
     music_bar: Entity<super::music::MusicBar>,
@@ -1253,6 +1589,10 @@ impl AppView {
                 this.submit_search(q, window, cx);
             }
             InputEvent::Change => {
+                if this.ignore_search_change {
+                    this.ignore_search_change = false;
+                    return;
+                }
                 this.sel_suggestion = None;
                 let q = state.read(cx).value().to_string();
                 this.update_suggestions(q, cx);
@@ -1321,6 +1661,14 @@ impl AppView {
         subs.push(window.observe_window_visibility({
             let paused_by_us = std::rc::Rc::new(std::cell::RefCell::new(Vec::<WeakEntity<Player>>::new()));
             move |vis, window, cx| {
+                crate::idle_inhibit::set_main_visible(cx, vis.is_visible());
+                // automatic picture-in-picture on minimize (deferred: it opens or closes
+                // another window); its player keeps playing below
+                let minimized = !vis.is_visible() && window_minimized(window);
+                let auto_pip = minimized.then(|| crate::ui::pip::auto_pip_player(cx)).flatten();
+                if minimized || vis.is_visible() {
+                    cx.defer(move |cx| crate::ui::pip::main_window_minimized(minimized, cx));
+                }
                 // minimized or in the tray, nobody sees the video: stop decoding it (audio
                 // and a picture-in-picture window go on). Only when Windows says minimized:
                 // elsewhere "not visible" can also mean covered by another window.
@@ -1332,7 +1680,7 @@ impl AppView {
                     if store::settings_snapshot().background_play || !window_minimized(window) {
                         return;
                     }
-                    let pip = crate::ui::pip::owner(cx);
+                    let pip = crate::ui::pip::owner(cx).or(auto_pip);
                     for player in tab_players(cx) {
                         let playback = player.read(cx);
                         if pip.as_ref() == Some(&player) || playback.paused || playback.video.is_none() { continue; }
@@ -1452,6 +1800,7 @@ impl AppView {
             show_suggestions: false,
             suggestion_serial: 0,
             sel_suggestion: None,
+            ignore_search_change: false,
             mini_view,
             music_bar,
             mini_geom: load_mini_geom(),
@@ -2061,6 +2410,16 @@ impl AppView {
             toast(cx, t("Opened in a new tab"));
             cx.notify();
         }
+    }
+
+    /// The confirm dialog's button. Its action runs once this view is no longer being
+    /// updated: actions that refresh the pages (clearing the watch history) update this
+    /// view, which GPUI refuses from inside its own update and closed the app (#503).
+    fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Dialog::Confirm { on_confirm, .. }) = self.dialog.take() {
+            window.defer(cx, move |window, cx| on_confirm(window, cx));
+        }
+        cx.notify();
     }
 
     pub fn switch_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -3011,14 +3370,21 @@ impl AppView {
         }
         if search_focused || dialog_focused {
             if search_focused && (k == "down" || k == "up") {
-                let n = self.all_suggestions().len();
+                let suggestions = self.all_suggestions();
+                let n = suggestions.len();
                 if n > 0 {
-                    self.sel_suggestion = Some(match (self.sel_suggestion, k) {
+                    let idx = match (self.sel_suggestion, k) {
                         (None, "down") => 0,
                         (None, _) => n - 1,
                         (Some(i), "down") => (i + 1) % n,
                         (Some(i), _) => (i + n - 1) % n,
-                    });
+                    };
+
+                    self.sel_suggestion = Some(idx);
+                    if let Some(text) = suggestions.get(idx).cloned() {
+                        self.ignore_search_change = true;
+                        self.search.update(cx, |s, cx| s.set_value(text, window, cx));
+                    }
                     cx.notify();
                 }
             }
@@ -3313,6 +3679,9 @@ impl AppView {
                             .border_1()
                             .border_color(p.border)
                             .bg(if p.dark { rgb(0x121212).into() } else { p.bg })
+                            // a long query scrolls inside the box instead of widening it (#574)
+                            .min_w_0()
+                            .overflow_hidden()
                             .child(Input::new(&self.search).appearance(false).cleanable(true)),
                     )
                     .child(
@@ -3367,11 +3736,13 @@ impl AppView {
                                             .when(sel == Some(i), |d| d.bg(p.hover))
                                             .hover(move |st| st.bg(p.hover))
                                             .child(icon(if is_hist { "history" } else { "search" }).size_4().text_color(p.text2))
-                                            .child(div().flex_1().text_color(p.text).font_weight(FontWeight::MEDIUM).child(s))
+                                            // one line, cut with "…", so long queries stay inside the list (#574)
+                                            .child(div().flex_1().min_w_0().truncate().text_color(p.text).font_weight(FontWeight::MEDIUM).child(s))
                                             .when(is_hist, |d| {
                                                 d.child(
                                                     div()
                                                         .id(SharedString::from(format!("sugx-{i}")))
+                                                        .flex_none()
                                                         .text_xs()
                                                         .text_color(p.link)
                                                         .child(t("Remove"))
@@ -3405,7 +3776,9 @@ impl AppView {
                     .child(drag_gap("drag-c").w_3())
                     .child(window_controls(maximized, cx)),
             );
-        #[cfg(target_os = "linux")]
+        // On narrow windows the drag gaps shrink to a few pixels, so the controls
+        // and search field move the window too.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         let bar = super::topbar_drag::wrap(bar, self.search.clone(), window, cx);
         bar
     }
@@ -4371,12 +4744,7 @@ impl AppView {
                         this.dialog = None;
                         cx.notify();
                     }))).child(
-                        pill("dlg-ok", None, confirm.clone(), cx).bg(rgb(0xcc0000)).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(Dialog::Confirm { on_confirm, .. }) = this.dialog.take() {
-                                on_confirm(window, cx);
-                            }
-                            cx.notify();
-                        })),
+                        pill("dlg-ok", None, confirm.clone(), cx).bg(rgb(0xcc0000)).text_color(white()).on_click(cx.listener(|this, _, window, cx| this.confirm_dialog(window, cx))),
                     ),
                 )
                 .into_any_element(),
@@ -4487,6 +4855,22 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::add(&crate::perf::APP_RENDERS, 1);
         CONTROL_RECTS.with(|r| r.borrow_mut().0.clear());
+        // once per expiry: the browser session stopped counting towards the YouTube history (#519)
+        {
+            static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let expired = crate::api::web::expired();
+            if expired && !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                cx.defer(|cx| {
+                    toast_with_action(
+                        cx,
+                        t("Your browser session expired, so videos you watch don't reach your YouTube history"),
+                        Some((t("Connect").into(), Arc::new(|_, cx| open_web_sign_in(cx)))),
+                    )
+                });
+            } else if !expired {
+                TOLD.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| crate::perf::mark("first frame"));

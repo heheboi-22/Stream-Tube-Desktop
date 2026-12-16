@@ -59,6 +59,10 @@ pub struct WatchPage {
     comment_sort_new: bool,
     /// "Timed" view: comments that mention a timestamp, shown once playback reaches it
     comment_timed: bool,
+    /// narrow window: the comments are folded into a card above Up Next until opened (#505)
+    comments_open: bool,
+    /// the last layout was one column
+    narrow: bool,
     /// While the timed view is open: refreshes it as playback moves and loads more
     /// comments to find timestamped ones. Dropped (stopped) when the view closes.
     timed_ticker: Option<Task<()>>,
@@ -107,6 +111,27 @@ fn jump_to(t: f64, window: &mut Window, cx: &mut App) {
 }
 
 impl WatchPage {
+    /// Live tests: (one column, comments open, comments loaded, related loaded).
+    #[cfg(test)]
+    pub(crate) fn narrow_state(&self) -> (bool, bool, usize, usize) {
+        let comments = match &self.comments { Some(Load::Ready(c)) => c.comments.len(), _ => 0 };
+        (self.narrow, self.comments_open, comments, self.info.ready().map(|w| w.related.len()).unwrap_or(0))
+    }
+
+    /// Live tests: scrolls the page to its bottom.
+    #[cfg(test)]
+    pub(crate) fn scroll_to_bottom(&self) {
+        let max = self.scroll.max_offset();
+        self.scroll.set_offset(point(px(0.), -max.y));
+    }
+
+    /// Live tests: the chat list's viewport and how far it can scroll, once it has messages.
+    #[cfg(test)]
+    pub(crate) fn chat_layout(&self) -> Option<(Bounds<Pixels>, Point<Pixels>, usize, Pixels)> {
+        let chat = self.chat.as_ref()?;
+        (!chat.messages.is_empty()).then(|| (chat.scroll.bounds(), chat.scroll.max_offset(), chat.messages.len(), chat.scroll.offset().y))
+    }
+
     pub fn new(id: String, playlist_id: Option<String>, start: Option<f64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let pl = player(cx);
         let sub = cx.subscribe(&pl, |this: &mut Self, _, ev: &PlayerEvent, cx| {
@@ -180,6 +205,8 @@ impl WatchPage {
             sending_reactions: HashSet::new(),
             comment_sort_new: false,
             comment_timed: false,
+            comments_open: false,
+            narrow: false,
             timed_ticker: None,
             timed_shown: 0,
             replies: HashMap::new(),
@@ -387,7 +414,7 @@ impl WatchPage {
             .border_1()
             .border_color(p.border)
             .overflow_hidden()
-            .when(!chat.hidden, |d| d.when_some(height, |d, h| d.h(h)))
+            .when(!chat.hidden, |d| d.when_some(height, |d, h| d.flex_none().h(h)))
             .child(header);
         if chat.hidden {
             return Some(panel.into_any_element());
@@ -473,7 +500,11 @@ impl WatchPage {
                     }
                 })))
             });
-        panel = panel.child(nested_scroll("chat-wrap", list)).child(input_row);
+        // Beside the player the panel is as tall as it, so the wrapper must take the room
+        // left between the header and the input (flex, shrinkable): as a plain block it
+        // grew to every message, the list never scrolled and pushed the input away (#529).
+        let wrap = nested_scroll("chat-wrap", list).when(height.is_some(), |d| d.flex().flex_col().flex_1().min_h_0());
+        panel = panel.child(wrap).child(input_row);
         Some(panel.into_any_element())
     }
 
@@ -916,7 +947,16 @@ impl WatchPage {
                             .child(pill("w-share", Some("share-2"), "Share", cx).on_click(move |_, _, cx| {
                                 copy_to_clipboard(format!("https://youtu.be/{share_id}"), cx)
                             }))
-                            .child(pill("w-dl", Some("download"), "Download", cx).on_click(move |ev, window, cx| {
+                            .child(pill(
+                                "w-dl",
+                                Some(if crate::downloads::video_state(&v_dl.id, cx) == Some(true) { "check" } else { "download" }),
+                                match crate::downloads::video_state(&v_dl.id, cx) {
+                                    Some(true) => "Downloaded",
+                                    Some(false) => "Downloading…",
+                                    None => "Download",
+                                },
+                                cx,
+                            ).on_click(move |ev, window, cx| {
                                 open_menu(ev.position(), download_menu_items(&v_dl, ev.position()), window, cx);
                             }))
                             .child(pill("w-save", Some("bookmark"), "Save", cx).on_click(move |_, window, cx| {
@@ -1317,6 +1357,56 @@ impl WatchPage {
         el
     }
 
+    /// One column (narrow window): the comments as one card, like YouTube's app, so Up
+    /// Next follows the video's details instead of coming after every comment (#505).
+    fn render_comments_card(&mut self, w: &WatchInfo, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        if store::settings_snapshot().hide_comments || (self.comments.is_none() && w.comments_token.is_none()) {
+            return self.render_comments(w, None, cx);
+        }
+        let ready = match &self.comments {
+            Some(Load::Ready(c)) => Some(c.clone()),
+            _ => None,
+        };
+        let count = ready.as_ref().and_then(|c| c.count_text.clone()).or(w.comment_count_text.clone()).unwrap_or_default();
+        let first = ready.as_ref().and_then(|c| c.comments.first().cloned());
+        div()
+            .id("comments-card")
+            .mt_4()
+            .p_3()
+            .rounded_xl()
+            .bg(p.chip)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(p.text).child(translate("Comments").to_string()))
+                    .child(div().text_sm().text_color(p.text2).child(count.replace(" Comments", "").replace(" comments", "")))
+                    .child(div().flex_1())
+                    .child(icon("chevron-down").size_4().text_color(p.text2)),
+            )
+            .child(match first {
+                Some(c) => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(avatar(c.author_avatar.as_deref(), px(24.), &c.author, cx))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(p.text).child(c.text.replace('\n', " "))),
+                None => div().text_sm().text_color(p.text2).child(if ready.is_some() { translate("No comments yet") } else { translate("Loading…") }.to_string()),
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.comments_open = true;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     fn render_comments(&mut self, w: &WatchInfo, sidebar_h: Option<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         if store::settings_snapshot().hide_comments {
@@ -1380,6 +1470,13 @@ impl WatchPage {
                 .gap_6()
                 .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(p.text).child(count_label))
                 .child(sort_chips)
+                // one column: fold them back into their card, Up Next is below
+                .when(self.narrow, |d| {
+                    d.child(div().flex_1()).child(icon_button("comments-fold", "chevron-up", cx).on_click(cx.listener(|this, _, _, cx| {
+                        this.comments_open = false;
+                        cx.notify();
+                    })))
+                })
         };
         let mut col = div().flex().flex_col().gap(if compact { px(16.) } else { px(24.) });
         if let Some(editor) = self.comment_editor(None, cx) {
@@ -2134,10 +2231,12 @@ impl Render for WatchPage {
         let avail = vp.width - px(48.);
         let side_w = px(402.);
         let two_col = avail > px(1000.);
+        self.narrow = !two_col;
         let swap_layout = settings.swap_comments_related && !theater && two_col;
         // infinite scroll: comments, then related
+        let comments_shown = !self.narrow || self.comments_open;
         let comments_near_bottom = if swap_layout { near_bottom(&self.comments_scroll, 300.0) } else { near_bottom(&self.scroll, 600.0) };
-        if comments_near_bottom {
+        if comments_near_bottom && comments_shown {
             if let Some(Load::Ready(c)) = &self.comments {
                 if let (Some(tok), false) = (c.continuation.clone(), self.comments_more_loading) {
                     self.comments_more_loading = true;
@@ -2173,6 +2272,8 @@ impl Render for WatchPage {
                 let i = self.render_info(w, cx);
                 let below = if swap_layout {
                     div().pt_4().child(self.render_related(w, cx)).into_any_element()
+                } else if !two_col && !self.comments_open {
+                    self.render_comments_card(w, cx)
                 } else {
                     self.render_comments(w, None, cx)
                 };

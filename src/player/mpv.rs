@@ -475,23 +475,16 @@ const OBSERVED: &[(&str, c_int)] = &[
 ];
 
 #[cfg(windows)]
-fn set_playback_awake(playing: bool, video: bool) {
+fn set_playback_awake(playing: bool) {
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
-    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetThreadExecutionState(flags: u32) -> u32;
     }
 
-    let mut flags = ES_CONTINUOUS;
-    if playing {
-        flags |= ES_SYSTEM_REQUIRED;
-        if video {
-            flags |= ES_DISPLAY_REQUIRED;
-        }
-    }
+    let flags = ES_CONTINUOUS | if playing { ES_SYSTEM_REQUIRED } else { 0 };
     unsafe { SetThreadExecutionState(flags) };
 }
 
@@ -685,8 +678,6 @@ impl Mpv {
             let ev_cb = events.clone();
             let t1 = std::thread::Builder::new().name("mpv-events".into()).spawn(move || {
                 let (_, f) = lib().unwrap();
-                #[cfg(windows)]
-                let (mut playing, mut has_video) = (false, false);
                 loop {
                     let e = (f.wait_event)(ev_handle.0, -1.0);
                     if e.is_null() {
@@ -729,16 +720,8 @@ impl Mpv {
                                     }
                                 };
                                 #[cfg(windows)]
-                                match name {
-                                    "core-idle" => {
-                                        playing = matches!(val.as_ref(), Some(PropValue::Flag(false)));
-                                        set_playback_awake(playing, has_video);
-                                    }
-                                    "dwidth" => {
-                                        has_video = matches!(val.as_ref(), Some(PropValue::Double(width)) if *width > 0.0);
-                                        set_playback_awake(playing, has_video);
-                                    }
-                                    _ => {}
+                                if name == "core-idle" {
+                                    set_playback_awake(matches!(val.as_ref(), Some(PropValue::Flag(false))));
                                 }
                                 if let Some(v) = val {
                                     ev_cb(MpvEvent::Prop(name, v));
@@ -749,7 +732,7 @@ impl Mpv {
                     }
                 }
                 #[cfg(windows)]
-                set_playback_awake(false, false);
+                set_playback_awake(false);
             })?;
 
             mpv.threads.lock().extend([t1, t2]);

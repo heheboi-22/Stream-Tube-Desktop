@@ -6125,7 +6125,7 @@ checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "streamtube"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6156,6 +6156,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "windows 0.62.2",
+ "x11rb",
  "zbus 5.19.0",
 ]
 

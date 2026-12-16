@@ -1,5 +1,7 @@
 package com.streamtube.app.ui.screens.watch
 
+import androidx.compose.runtime.rememberUpdatedState
+import kotlinx.coroutines.flow.first
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -101,6 +103,8 @@ class PlayerSheetState {
     var pullUp by mutableFloatStateOf(0f)
     /** How far the mini player is being swiped down to close, 0..1. */
     var dismiss by mutableFloatStateOf(0f)
+    /** Fullscreen: how far the video is being swiped, as a share of its height (down > 0). */
+    var fsPull by mutableFloatStateOf(0f)
 
     // The floating mini player (YouTube's style): where it is, in px, and how big.
     var floatX by mutableFloatStateOf(Float.NaN)
@@ -184,15 +188,34 @@ fun PlayerSheet(
         }
     }
 
+    // The layout switches to (or from) fullscreen once the screen has turned, not before: switching
+    // first stretched the video over the upright screen and then rotated it, a jump at each end.
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val landscape by rememberUpdatedState(config.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
+    val tablet = config.smallestScreenWidthDp >= 600
+    val portraitVideo by rememberUpdatedState(state.aspectRatio < 0.95f)
+    var fs by remember { mutableStateOf(sheet.fullscreen) }
+    LaunchedEffect(sheet.fullscreen) {
+        val on = sheet.fullscreen
+        if (fs == on) return@LaunchedEffect
+        kotlinx.coroutines.withTimeoutOrNull(900) {
+            androidx.compose.runtime.snapshotFlow { if (on) portraitVideo || landscape else tablet || !landscape }.first { it }
+        }
+        fs = on
+    }
+    LaunchedEffect(fs) {
+        if (sheet.fsPull != 0f) androidx.compose.animation.core.animate(sheet.fsPull, 0f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) { v, _ -> sheet.fsPull = v }
+    }
+
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val p = sheet.progress.value
         val fullW = maxWidth
         val fullH = maxHeight
-        val wide = !sheet.fullscreen && fullW > 700.dp
-        val videoWExpanded = if (sheet.fullscreen) fullW else if (wide) fullW * 0.62f else fullW
+        val wide = !fs && fullW > 700.dp
+        val videoWExpanded = if (fs) fullW else if (wide) fullW * 0.62f else fullW
         val aspect = state.aspectRatio.coerceIn(0.5f, 2.5f)
         val videoHExpanded = when {
-            sheet.fullscreen -> fullH
+            fs -> fullH
             wide -> (videoWExpanded / 16f * 9f).coerceAtMost(fullH * 0.62f)
             else -> (videoWExpanded / aspect).coerceIn(videoWExpanded * 9f / 16f, fullH * 0.6f)
         }
@@ -207,19 +230,19 @@ fun PlayerSheet(
         val floatMinY = statusTop + floatMargin
         val floatMaxY = (fullH - bottomBarHeight - floatH - floatMargin).coerceAtLeast(floatMinY)
         val floatXDp = if (sheet.floatX.isNaN()) fullW - floatW - floatMargin else with(density) { sheet.floatX.toDp() }
-        val floatYDp = if (sheet.floatY.isNaN()) floatMaxY else with(density) { sheet.floatY.toDp() }.coerceIn(floatMinY, floatMaxY)
+        val floatYDp = if (sheet.floatY.isNaN()) floatMaxY else with(density) { sheet.floatY.toDp() }.coerceIn(floatMinY, if (sheet.dismiss > 0f) fullH else floatMaxY)
         val collapsedTop = if (floating) floatYDp else fullH - bottomBarHeight - miniH
-        val topPad = if (sheet.fullscreen) 0.dp else statusTop * p
+        val topPad = if (fs) 0.dp else statusTop * p
         val sheetTop = if (floating) 0.dp else lerp(collapsedTop, 0.dp, p)
         val sheetH = if (floating) fullH else lerp(miniH, fullH, p)
-        val videoX = if (floating && !sheet.fullscreen) lerp(floatXDp, 0.dp, p) else 0.dp
+        val videoX = if (floating && !fs) lerp(floatXDp, 0.dp, p) else 0.dp
         val videoY = if (floating) lerp(floatYDp, topPad, p) else topPad
         val videoW = lerp(if (floating) floatW else miniW, videoWExpanded, p)
         val videoH = lerp(if (floating) floatH else miniH, videoHExpanded, p)
         val rangePx = with(density) { (collapsedTop - (if (floating) statusTop else 0.dp)).toPx() }.coerceAtLeast(1f)
         val miniAlpha = if (floating) 0f else (1f - p * 4f).coerceIn(0f, 1f)
         val detailAlpha = ((p - 0.4f) / 0.6f).coerceIn(0f, 1f)
-        val floatingRest = floating && p <= 0.001f && !sheet.fullscreen
+        val floatingRest = floating && p <= 0.001f && !fs
         LaunchedEffect(floating) { if (!floating) sheet.tucked = 0 }
         // Opening the player (a new video, the expand button) brings a tucked window back for next time.
         LaunchedEffect(p > 0.5f) { if (p > 0.5f && sheet.tucked != 0) { sheet.tucked = 0; sheet.floatX = Float.NaN } }
@@ -238,7 +261,7 @@ fun PlayerSheet(
             // Swiping the mini player further down closes it.
             if (left < 0f && sheet.progress.value <= 0f && !floating) sheet.dismiss = (sheet.dismiss - left * rangePx / dismissRangePx).coerceAtMost(1f)
         }
-        val dragModifier = if (sheet.fullscreen) Modifier else Modifier.draggable(
+        val dragModifier = if (fs) Modifier else Modifier.draggable(
             drag, Orientation.Vertical,
             onDragStarted = {
                 isDragging = true
@@ -300,6 +323,21 @@ fun PlayerSheet(
             }
             sheet.floatY = y
         }
+        val floatHPx = floatWPx * 9f / 16f
+        /** Slides the floating player out through the bottom edge, then stops playback. */
+        fun dismissFloat(velocityY: Float) {
+            val from = if (sheet.floatY.isNaN()) maxYPx else sheet.floatY
+            val to = with(density) { fullH.toPx() } + 24f
+            scope.launch {
+                androidx.compose.animation.core.animate(from, to, initialVelocity = velocityY.coerceAtLeast(0f), animationSpec = spring(dampingRatio = 1f, stiffness = Spring.StiffnessMediumLow)) { y, _ ->
+                    sheet.floatY = y
+                    sheet.dismiss = ((y - maxYPx) / floatHPx).coerceIn(0f, 1f)
+                }
+                manager.stop(); onClosed()
+                sheet.floatY = Float.NaN
+                sheet.dismiss = 0f
+            }
+        }
         fun untuck() {
             val side = sheet.tucked
             if (side == 0) return
@@ -318,13 +356,18 @@ fun PlayerSheet(
             }
             .pointerInput(Unit) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
                     var moved = false
+                    var pinched = false
                     var travel = Offset.Zero
+                    val velocity = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                    velocity.addPosition(down.uptimeMillis, down.position)
                     do {
                         val event = awaitPointerEvent()
                         val pan = event.calculatePan()
                         val zoom = event.calculateZoom()
+                        if (zoom != 1f) pinched = true
+                        event.changes.firstOrNull()?.let { velocity.addPosition(it.uptimeMillis, it.position) }
                         if (!moved) {
                             travel += pan
                             if (travel.getDistance() > viewConfiguration.touchSlop || zoom != 1f) moved = true
@@ -336,17 +379,29 @@ fun PlayerSheet(
                             val x0 = if (sheet.floatX.isNaN()) fullWPx - oldW - marginPx else sheet.floatX
                             val y0 = if (sheet.floatY.isNaN()) maxYPx else sheet.floatY
                             sheet.floatX = x0 + pan.x - (newW - oldW) / 2f
-                            sheet.floatY = (y0 + pan.y - (newW - oldW) * 9f / 32f).coerceIn(minYPx - 40f, maxYPx + 40f)
+                            // Below the bottom edge it follows the finger out (to close it), fading as it goes.
+                            sheet.floatY = (y0 + pan.y - (newW - oldW) * 9f / 32f).coerceIn(minYPx - 40f, maxYPx + floatHPx)
+                            sheet.dismiss = ((sheet.floatY - maxYPx) / floatHPx).coerceIn(0f, 1f)
                             event.changes.forEach { if (it.positionChanged()) it.consume() }
                         }
                     } while (event.changes.any { it.pressed })
-                    if (moved) settleFloat()
+                    if (moved) {
+                        val v = velocity.calculateVelocity()
+                        // As in YouTube's app: pulled out past the bottom, or flung down, it closes.
+                        val flungDown = !pinched && v.y > 1800f && v.y > kotlin.math.abs(v.x) * 1.4f
+                        if (sheet.dismiss > 0.5f || flungDown) dismissFloat(v.y) else {
+                            if (sheet.dismiss > 0f) scope.launch {
+                                androidx.compose.animation.core.animate(sheet.dismiss, 0f, animationSpec = spring(stiffness = Spring.StiffnessMedium)) { d, _ -> sheet.dismiss = d }
+                            }
+                            settleFloat()
+                        }
+                    }
                 }
             }
 
         Box(
             Modifier.offset(y = sheetTop).fillMaxWidth().height(sheetH)
-                .graphicsLayer { translationY = sheet.dismiss * size.height; alpha = 1f - sheet.dismiss * 0.8f }
+                .graphicsLayer { translationY = if (floating) 0f else sheet.dismiss * size.height; alpha = 1f - sheet.dismiss * 0.8f }
                 .background(
                     when {
                         floating -> MaterialTheme.colorScheme.background.copy(alpha = p)
@@ -358,7 +413,7 @@ fun PlayerSheet(
             if (topPad > 0.dp) Box(Modifier.fillMaxWidth().height(topPad).graphicsLayer { alpha = if (floating) p else 1f }.background(Color.Black))
 
             // Details below the video (or beside it on wide screens).
-            if (p > 0.01f && !sheet.fullscreen) {
+            if (p > 0.01f && !fs) {
                 if (wide) {
                     Box(Modifier.offset(x = videoWExpanded).width(fullW - videoWExpanded).fillMaxHeight().padding(top = topPad).graphicsLayer { alpha = detailAlpha }) {
                         WatchDetails(manager, state, vm, onPanel = { sheet.panel = it }, onDownload = onDownload, onSave = onSave)
@@ -388,15 +443,18 @@ fun PlayerSheet(
             // In fullscreen a side panel (comments, chapters, chat) takes the right of the screen and the
             // picture moves into the space left of it, whole, like YouTube's.
             val panelW = (fullW * 0.42f).coerceIn(300.dp, 440.dp)
-            val sideW by androidx.compose.animation.core.animateDpAsState(if (sheet.fullscreen && sheet.panel != null) panelW else 0.dp, label = "sidePanel")
+            val sideW by androidx.compose.animation.core.animateDpAsState(if (fs && sheet.panel != null) panelW else 0.dp, label = "sidePanel")
             var moreVideos by remember { mutableStateOf(false) }
             LaunchedEffect(sheet.fullscreen, current.id) { moreVideos = false }
             Box(
-                (if (sheet.fullscreen) Modifier.fillMaxSize() else Modifier.offset(x = videoX, y = videoY).size(videoW, videoH)
+                (if (fs) Modifier.fillMaxSize() else Modifier.offset(x = videoX, y = videoY).size(videoW, videoH)
                     .then(if (floating && p < 1f) Modifier.shadow(10.dp * (1f - p), RoundedCornerShape(12.dp * (1f - p))).clip(RoundedCornerShape(12.dp * (1f - p))) else Modifier))
                     .graphicsLayer {
-                        val k = 1f + 0.06f * sheet.pullUp
+                        val down = sheet.fsPull.coerceIn(0f, 1f)
+                        val up = sheet.fsPull.coerceIn(-1f, 0f)
+                        val k = (1f + 0.06f * sheet.pullUp) * (1f - 0.12f * down)
                         scaleX = k; scaleY = k
+                        translationY = size.height * (0.35f * down + 0.06f * up)
                         transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
                     }
                     .background(Color.Black).then(if (floatingRest) floatGestures else dragModifier)
@@ -430,12 +488,24 @@ fun PlayerSheet(
                     }
                     if (p > 0.6f) {
                         PlayerControls(
-                            manager, state, sheet.fullscreen,
+                            manager, state, fs,
                             onToggleFullscreen = { sheet.fullscreen = !sheet.fullscreen },
                             onCollapse = { scope.launch { sheet.collapse() } },
                             onOpenSettings = { showSettings = true },
                             onOpenChapters = { sheet.panel = WatchPanel.Chapters },
                             onTitleClick = { if (state.details != null) sheet.panel = if (sheet.panel == WatchPanel.Description) null else WatchPanel.Description },
+                            onSwipeDrag = { v ->
+                                val canExit = moreVideos || settings.swipeToDismissFullscreen
+                                val canMore = !moreVideos && state.details?.related?.any { it is com.streamtube.app.data.model.VideoItem } == true
+                                sheet.fsPull = when {
+                                    v > 0f && canExit && !moreVideos -> v
+                                    v < 0f && canMore -> v
+                                    else -> 0f
+                                }
+                            },
+                            onSwipeRelease = {
+                                scope.launch { androidx.compose.animation.core.animate(sheet.fsPull, 0f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) { v, _ -> sheet.fsPull = v } }
+                            },
                             onSwipeUp = { if (state.details?.related?.any { it is com.streamtube.app.data.model.VideoItem } == true) moreVideos = true },
                             onSwipeDown = { if (moreVideos) moreVideos = false else if (settings.swipeToDismissFullscreen) sheet.fullscreen = false },
                             fullscreenActions = {
@@ -460,9 +530,9 @@ fun PlayerSheet(
                         cards, pos.positionMs, state.aspectRatio,
                         onOpen = { card -> card.open(manager, appActions) { sheet.fullscreen = false } },
                     )
-                    if (p > 0.6f) UpNextOverlay(state, manager, sheet.fullscreen)
+                    if (p > 0.6f) UpNextOverlay(state, manager, fs)
                     androidx.compose.animation.AnimatedVisibility(
-                        sheet.fullscreen && moreVideos, Modifier.align(Alignment.BottomCenter),
+                        fs && moreVideos, Modifier.align(Alignment.BottomCenter),
                         enter = androidx.compose.animation.slideInVertically { it } + fadeIn(),
                         exit = androidx.compose.animation.slideOutVertically { it } + fadeOut(),
                     ) {
@@ -472,7 +542,7 @@ fun PlayerSheet(
                 }
                 // Fullscreen: chapters, comments and the rest open beside the video, as on YouTube.
                 androidx.compose.animation.AnimatedVisibility(
-                    sheet.fullscreen && sheet.panel != null, Modifier.align(Alignment.CenterEnd),
+                    fs && sheet.panel != null, Modifier.align(Alignment.CenterEnd),
                     enter = androidx.compose.animation.slideInHorizontally { it } + fadeIn(),
                     exit = androidx.compose.animation.slideOutHorizontally { it } + fadeOut(),
                 ) {

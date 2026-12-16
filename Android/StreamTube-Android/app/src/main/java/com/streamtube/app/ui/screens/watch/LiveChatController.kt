@@ -35,6 +35,7 @@ class LiveChatController(
     val state: StateFlow<LiveChatState> = _state.asStateFlow()
     private var tokens: ChatTokens? = null
     private var sendParams: String? = null
+    private var ownerId: String? = null
     private var job: Job? = null
 
     fun start() {
@@ -100,16 +101,33 @@ class LiveChatController(
 
     /** Sends [text]; returns an error message, or null when YouTube took it. */
     suspend fun send(text: String): String? {
-        val channelId = channelUrl.substringAfter("/channel/", "").substringBefore('/').substringBefore('?')
-        if (!channelId.startsWith("UC")) return "Couldn't find the stream's channel"
         _state.update { it.copy(sending = true) }
         return try {
+            val web = c.account.webAuth()
+            // youtube.com's own params for this account: YouTube rejects the hand-built ones
+            // ("Precondition check failed") on most streams. Read them again when the chat
+            // was opened signed out, or its first reads didn't carry them.
+            if (web != null && sendParams == null) {
+                val fresh = runCatching { LiveChat.tokens(videoId, web) }.getOrNull()
+                fresh?.channelId?.let { ownerId = it }
+                sendParams = fresh?.sendParams
+                    ?: fresh?.let { f -> runCatching { LiveChat.poll(f.top, web).sendParams }.getOrNull() }
+            }
+            val channelId = channelId() ?: return "Couldn't find the stream's channel"
             c.account.sendLiveChat(channelId, videoId, text.trim(), sendParams); null
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             e.message?.takeIf { it.length < 200 } ?: describe(e)
         } finally {
             _state.update { it.copy(sending = false) }
         }
+    }
+
+    /** The stream's channel ("UC…"): from its link, else from the watch page (a handle link has none). */
+    private suspend fun channelId(): String? {
+        channelUrl.substringAfter("/channel/", "").substringBefore('/').substringBefore('?')
+            .takeIf { it.startsWith("UC") }?.let { return it }
+        (ownerId ?: tokens?.channelId)?.let { return it }
+        return runCatching { LiveChat.tokens(videoId) }.getOrNull()?.channelId?.also { ownerId = it }
     }
 
     companion object { const val MAX = 250 }

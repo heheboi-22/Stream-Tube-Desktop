@@ -371,7 +371,8 @@ impl Render for SearchPage {
                             ).into_any_element()
                         }
                     };
-                    div().flex().justify_center().child(div().w(width).pb_4().child(element)).into_any_element()
+                    // full width, so the results column sits in the middle on wide windows
+                    div().w_full().flex().justify_center().child(div().w(width).pb_4().child(element)).into_any_element()
                 })
                 .absolute()
                 .inset_0()
