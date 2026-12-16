@@ -1648,7 +1648,12 @@ impl Player {
         // while keeping a steady live buffer and reconnect resilience (#442).
         if info.is_live {
             opts.push("cache-secs=30".into());
-            opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
+            opts.push("cache-pause-initial=yes".into());
+            opts.push("cache-pause-wait=3".into());
+            // Quote demuxer-lavf-o with mpv's %len% syntax so commas are not split by loadfile.
+            // live_start_index=-6 keeps a safer cushion behind the live edge than FFmpeg's -3 default.
+            let lavf_o = "live_start_index=-6,reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5";
+            opts.push(format!("demuxer-lavf-o=%{}%{lavf_o}", lavf_o.len()));
         } else {
             opts.push("cache-secs=40".into());
         }
