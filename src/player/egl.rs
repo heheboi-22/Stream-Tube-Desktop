@@ -521,13 +521,13 @@ impl EglDmaBufContext {
 
         self.next_idx = (idx + 1) % self.slots.len();
         self.frame_generation = self.frame_generation.wrapping_add(1);
-        let gen = self.frame_generation;
+        let generation = self.frame_generation;
         let slot = &mut self.slots[idx];
         if let Some(surface) = Arc::get_mut(&mut slot.surface) {
-            surface.generation = gen;
+            surface.generation = generation;
         } else {
             let mut next = (*slot.surface).clone();
-            next.generation = gen;
+            next.generation = generation;
             slot.surface = Arc::new(next);
         }
         (slot.fbo as c_int, slot.surface.clone())
