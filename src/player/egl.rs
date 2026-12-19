@@ -83,6 +83,8 @@ const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 
 static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
+const RING_INIT_SLOTS: usize = 4;
+const RING_MAX_SLOTS: usize = 8;
 
 struct GbmFns {
     _gbm_lib: Library,
@@ -337,6 +339,7 @@ pub(super) struct EglDmaBufContext {
     slots: Vec<FboSlot>,
     size: (u32, u32),
     next_idx: usize,
+    frame_generation: u64,
 }
 
 impl EglDmaBufContext {
@@ -455,6 +458,7 @@ impl EglDmaBufContext {
                 slots: Vec::new(),
                 size: (0, 0),
                 next_idx: 0,
+                frame_generation: 0,
             })
         }
     }
@@ -468,8 +472,8 @@ impl EglDmaBufContext {
             return Ok(());
         }
         self.destroy_slots();
-        let mut new_slots = Vec::with_capacity(3);
-        for _ in 0..3 {
+        let mut new_slots = Vec::with_capacity(RING_INIT_SLOTS);
+        for _ in 0..RING_INIT_SLOTS {
             match self.create_slot(w, h) {
                 Ok(slot) => new_slots.push(slot),
                 Err(e) => {
@@ -486,9 +490,46 @@ impl EglDmaBufContext {
     }
 
     pub(super) fn next_slot(&mut self) -> (c_int, Arc<DmaBufSurface>) {
-        let idx = self.next_idx % self.slots.len();
+        // Prefer a slot not currently held by Player.gpu_frame or a GPUI Scene
+        // so OpenGL never overwrites a DMA-BUF while Vulkan is sampling it.
+        let len = self.slots.len();
+        let mut chosen = None;
+        for offset in 0..len {
+            let idx = (self.next_idx + offset) % len;
+            if Arc::strong_count(&self.slots[idx].surface) == 1 {
+                chosen = Some(idx);
+                break;
+            }
+        }
+
+        let idx = match chosen {
+            Some(idx) => idx,
+            None if len < RING_MAX_SLOTS && self.size.0 > 0 && self.size.1 > 0 => {
+                match self.create_slot(self.size.0, self.size.1) {
+                    Ok(slot) => {
+                        self.slots.push(slot);
+                        self.slots.len() - 1
+                    }
+                    Err(e) => {
+                        eprintln!("[mpv] Failed to grow DMA-BUF ring ({len} -> {}): {e:#}", len + 1);
+                        self.next_idx % len
+                    }
+                }
+            }
+            None => self.next_idx % len,
+        };
+
         self.next_idx = (idx + 1) % self.slots.len();
-        let slot = &self.slots[idx];
+        self.frame_generation = self.frame_generation.wrapping_add(1);
+        let gen = self.frame_generation;
+        let slot = &mut self.slots[idx];
+        if let Some(surface) = Arc::get_mut(&mut slot.surface) {
+            surface.generation = gen;
+        } else {
+            let mut next = (*slot.surface).clone();
+            next.generation = gen;
+            slot.surface = Arc::new(next);
+        }
         (slot.fbo as c_int, slot.surface.clone())
     }
 

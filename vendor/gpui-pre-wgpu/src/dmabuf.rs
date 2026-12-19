@@ -17,6 +17,7 @@ pub(crate) struct ImportedDmaBuf {
     pub(crate) _texture: wgpu::Texture,
     pub(crate) _view: wgpu::TextureView,
     pub(crate) bind_group: wgpu::BindGroup,
+    pub(crate) generation: u64,
     pub(crate) last_used_frame: u64,
 }
 
@@ -42,8 +43,10 @@ impl DmaBufTextureCache {
     ) -> Result<()> {
         let frame = self.frame_counter;
         if let Some(entry) = self.entries.get_mut(&surface.id) {
-            entry.last_used_frame = frame;
-            return Ok(());
+            if entry.generation == surface.generation {
+                entry.last_used_frame = frame;
+                return Ok(());
+            }
         }
 
         let texture = import_dmabuf_texture(device, surface)?;
@@ -76,6 +79,7 @@ impl DmaBufTextureCache {
                 _texture: texture,
                 _view: view,
                 bind_group,
+                generation: surface.generation,
                 last_used_frame: frame,
             },
         );
