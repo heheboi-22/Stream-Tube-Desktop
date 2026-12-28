@@ -962,7 +962,10 @@ mod tab_playback_smoke {
             crate::player::controller::init(cx);
             let (window, app) = gpui_kit::open_window(WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(-10000.), px(-10000.)), size(px(720.), px(480.))))),
-                show: true, focus: false, ..Default::default()
+                show: true, focus: false,
+                // the top bar leaves out its window buttons under a system title bar
+                window_decorations: Some(gpui_kit::WindowDecorations::Client),
+                ..Default::default()
             }, cx, |window, cx| cx.new(|cx| AppView::new(window, cx))).unwrap();
             let watch = |id: &str| Route::Watch { id: id.to_owned(), playlist: None, start: Some(0.) };
             window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(watch("dQw4w9WgXcQ"), w, cx))).unwrap();
@@ -1039,7 +1042,10 @@ mod watch_page_live {
             crate::player::controller::init(cx);
             let (window, app) = gpui_kit::open_window(WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(-10000.), px(-10000.)), size))),
-                show: true, focus: false, ..Default::default()
+                show: true, focus: false,
+                // the top bar leaves out its window buttons under a system title bar
+                window_decorations: Some(gpui_kit::WindowDecorations::Client),
+                ..Default::default()
             }, cx, |window, cx| cx.new(|cx| AppView::new(window, cx))).unwrap();
             cx.spawn(async move |cx| {
                 let r = body(window, app, cx).await;
@@ -3941,7 +3947,7 @@ impl AppView {
                     .child(icon_button("settings", "settings", cx).on_click(cx.listener(|this, _, window, cx| this.go(Route::Settings, window, cx))))
                     .child(self.account_button(!wide, cx))
                     .child(drag_gap("drag-c").w_3())
-                    .child(window_controls(maximized, cx)),
+                    .when(!system_title_bar(window), |d| d.child(window_controls(maximized, cx))),
             );
         // On narrow windows the drag gaps shrink to a few pixels, so the controls
         // and search field move the window too.
@@ -5349,6 +5355,12 @@ fn drag_gap(id: &'static str) -> Stateful<Div> {
         }
     });
     gap
+}
+
+/// Whether the desktop draws a title bar with its own window buttons, so the
+/// top bar doesn't show a second set.
+fn system_title_bar(window: &Window) -> bool {
+    cfg!(target_os = "linux") && matches!(window.window_decorations(), Decorations::Server)
 }
 
 /// Minimize / maximize / close, drawn in the top bar. The OS handles the clicks

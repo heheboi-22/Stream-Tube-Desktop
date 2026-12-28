@@ -586,6 +586,7 @@ impl WaylandWindowState {
                 transparent: true,
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
+                finish_before_present: false,
             };
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };

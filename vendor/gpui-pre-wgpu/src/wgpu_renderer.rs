@@ -128,6 +128,11 @@ pub struct WgpuSurfaceConfig {
     /// Mobile platforms may prefer `Mailbox` (triple-buffering) to avoid
     /// blocking in `get_current_texture()` during lifecycle transitions.
     pub preferred_present_mode: Option<wgpu::PresentMode>,
+    /// Wait for the GPU to finish drawing a frame before presenting it.
+    ///
+    /// Needed where the display server may read the buffer without waiting for
+    /// the rendering fence, which shows half-drawn frames.
+    pub finish_before_present: bool,
 }
 
 struct WgpuPipelines {
@@ -273,6 +278,7 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    finish_before_present: bool,
 }
 
 impl WgpuRenderer {
@@ -526,6 +532,7 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            finish_before_present: config.finish_before_present,
         })
     }
 }
@@ -1221,15 +1228,28 @@ impl WgpuRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let premultiplied_alpha =
             self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
-        if let Err(error) = core.render_frame(
+        let submission = match core.render_frame(
             scene,
             &frame_view,
             size,
             premultiplied_alpha,
             wgpu::Color::TRANSPARENT,
         ) {
-            log::error!("{error:#}");
-            return false;
+            Ok(submission) => submission,
+            Err(error) => {
+                log::error!("{error:#}");
+                return false;
+            }
+        };
+
+        if self.finish_before_present
+            && let Err(error) = core.resources.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                // never hang the UI on a stuck GPU: present anyway
+                timeout: Some(std::time::Duration::from_millis(100)),
+            })
+        {
+            log::warn!("Waiting for the frame before presenting it failed: {error}");
         }
 
         core.resources.queue.present(frame);
@@ -2345,6 +2365,7 @@ impl WgpuRenderer {
             },
             transparent: self.surface_config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
             preferred_present_mode: Some(self.surface_config.present_mode),
+            finish_before_present: self.finish_before_present,
         };
 
         let surface = if needs_new_context {

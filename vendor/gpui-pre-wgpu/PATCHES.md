@@ -21,3 +21,9 @@ right-to-left lines (Arabic, Hebrew, ...) need visual left-to-right glyph orderi
   `ja-JP` fell through to Noto Sans CJK SC and kanji were drawn with Simplified
   Chinese glyph shapes. The locale is reduced to `ja` / `ko` before the font
   system is built. Fixed upstream in pop-os/cosmic-text#522 (not yet released).
+
+## Fork: finish a frame before presenting it
+
+- `WgpuSurfaceConfig::finish_before_present`: `WgpuRenderer::draw` waits (at most
+  100 ms) for the frame's submission before `present`. The X11 backend turns it on
+  when the X server has no explicit sync; see `gpui-pre-linux/PATCHES.md`.

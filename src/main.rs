@@ -166,9 +166,11 @@ fn main() {
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(720.), px(480.))),
-                // the app draws its own title bar; KDE added a second one (#664)
+                // Fork: the desktop draws the title bar (server-side decorations) and the top
+                // bar leaves out its own window buttons then. Desktops that can't draw one
+                // (GNOME on Wayland) fall back to the app's buttons.
                 #[cfg(target_os = "linux")]
-                window_decorations: Some(WindowDecorations::Client),
+                window_decorations: Some(WindowDecorations::Server),
                 // GPUI draws an inactive window at most ~30 times a second by default, so a
                 // 60 fps video watched next to another app ran at half rate; frames are only
                 // drawn when something changed, so an idle background window still costs nothing

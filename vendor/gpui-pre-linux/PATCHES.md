@@ -27,3 +27,12 @@ which makes the server send real touches instead, and `src/linux/x11/client.rs`
 forwards them as `PlatformInput::Touch` to the same recognizer. XI2 touch ids are
 unique per device, so `TouchId` is `(deviceid << 32) | detail`. This also covers
 XWayland sessions and gamescope (Steam Game Mode), which gives apps only X11.
+
+## Fork, X11: no half-drawn frames without explicit sync
+
+On XWayland under a compositor without `wp_linux_drm_syncobj` (for example wlroots
+with a `vkms` output next to the real GPU), the compositor could show a buffer the GPU
+was still drawing: for one frame the mini player or text was missing, with green
+blocks on AMD. `supports_explicit_sync` (`src/linux/x11/window.rs`) asks the X server
+for the Present `SYNCOBJ` capability, and without it the renderer finishes each frame
+before presenting it. Needs x11rb's `present` feature.
