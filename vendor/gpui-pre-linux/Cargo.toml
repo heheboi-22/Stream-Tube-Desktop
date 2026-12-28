@@ -249,7 +249,6 @@ features = [
     "resource_manager",
     "sync",
     "dri3",
-    "present",
 ]
 optional = true
 

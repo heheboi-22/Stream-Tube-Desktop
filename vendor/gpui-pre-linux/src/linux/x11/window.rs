@@ -21,7 +21,6 @@ use x11rb::{
     errors::ConnectionError,
     properties::{WmHints, WmSizeHints},
     protocol::{
-        present::{self, ConnectionExt as _},
         sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
@@ -99,32 +98,14 @@ fn query_render_extent(
     })
 }
 
-/// Whether the X server synchronizes presented buffers explicitly (Present 1.4 syncobjs).
+/// Whether the X server is XWayland.
 ///
-/// Without it the compositor has to rely on implicit fences. XWayland on a compositor
-/// without `wp_linux_drm_syncobj` doesn't reliably wait for them, and shows frames the
-/// GPU is still drawing: missing elements and, on AMD, green blocks.
-fn supports_explicit_sync(xcb: &Rc<XCBConnection>, x_window: xproto::Window) -> bool {
-    let query = || -> anyhow::Result<bool> {
-        let version = get_reply(
-            || "X11 PresentQueryVersion failed.",
-            xcb.present_query_version(1, 4),
-        )?;
-        if (version.major_version, version.minor_version) < (1, 4) {
-            return Ok(false);
-        }
-        let reply = get_reply(
-            || "X11 PresentQueryCapabilities failed.",
-            xcb.present_query_capabilities(x_window),
-        )?;
-        Ok(reply.capabilities & u32::from(present::Capability::SYNCOBJ) != 0)
-    };
-    let supported = query().unwrap_or_else(|error| {
-        log::info!("x11: no Present capabilities: {error:#}");
-        false
-    });
-    log::info!("x11: explicit sync supported: {supported}");
-    supported
+/// XWayland offers explicit sync (Present's `SYNCOBJ`) even when the Wayland compositor
+/// has no `wp_linux_drm_syncobj`. The driver then attaches no fence the compositor could
+/// wait for, and frames the GPU is still drawing reach the screen: missing elements and,
+/// on AMD, green blocks. X11 clients can't see what the compositor supports.
+fn is_xwayland(xcb: &Rc<XCBConnection>) -> bool {
+    matches!(xcb.extension_information("XWAYLAND"), Ok(Some(_)))
 }
 
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
@@ -811,7 +792,7 @@ impl X11WindowState {
                     // too
                     transparent: false,
                     preferred_present_mode: None,
-                    finish_before_present: !supports_explicit_sync(xcb, x_window),
+                    finish_before_present: is_xwayland(xcb),
                 };
                 WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
             };

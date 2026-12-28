@@ -26,4 +26,4 @@ right-to-left lines (Arabic, Hebrew, ...) need visual left-to-right glyph orderi
 
 - `WgpuSurfaceConfig::finish_before_present`: `WgpuRenderer::draw` waits (at most
   100 ms) for the frame's submission before `present`. The X11 backend turns it on
-  when the X server has no explicit sync; see `gpui-pre-linux/PATCHES.md`.
+  under XWayland; see `gpui-pre-linux/PATCHES.md`.
