@@ -1,5 +1,8 @@
 package com.streamtube.app.ui.components
 
+import com.streamtube.app.R
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -25,14 +28,20 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material3.Icon
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.togetherWith
+import androidx.compose.material.icons.outlined.NotificationsNone
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +60,7 @@ import com.streamtube.app.data.model.ContentItem
 import com.streamtube.app.data.model.PlaylistItem
 import com.streamtube.app.data.model.VideoItem
 import com.streamtube.app.data.services.Branding
+import com.streamtube.app.data.services.DeArrow
 import com.streamtube.app.ui.LocalActions
 import com.streamtube.app.ui.LocalContainer
 import com.streamtube.app.ui.LocalSettings
@@ -58,17 +68,36 @@ import com.streamtube.app.ui.theme.StreamTubeTheme
 import com.streamtube.app.util.Format
 import kotlinx.coroutines.launch
 
+/** Ordered thumbnail URLs to try: DeArrow override -> YouTube mid-video frame -> original. */
+internal fun thumbnailCandidates(video: VideoItem, override: String?): List<String> = buildList {
+    if (!override.isNullOrBlank()) {
+        add(override)
+        if (!video.isLive && !video.isUpcoming && !video.isShort && video.id.isNotBlank()) {
+            add("https://i.ytimg.com/vi/${video.id}/hq2.jpg")
+        }
+    }
+    if (video.thumbnail.isNotBlank()) add(video.thumbnail)
+}.distinct()
+
 /** DeArrow's community title and thumbnail for [video], when turned on in Settings. */
 @Composable
 fun rememberBranding(video: VideoItem): Branding {
     val s = LocalSettings.current
     val c = LocalContainer.current
     if (!s.daTitles && !s.daThumbnails) return Branding(null, null)
-    val initial = remember(video.id) { c.deArrow.cached(video.id) ?: Branding(null, null) }
-    val b by produceState(initial, video.id) {
-        value = runCatching { c.deArrow.branding(s.daServer, s.daThumbServer, video.id) }.getOrDefault(Branding(null, null))
+    val initial = remember(video.id, s.daServer, s.daThumbServer) {
+        c.deArrow.cached(s.daServer, s.daThumbServer, video.id) ?: Branding(null, null)
     }
-    return Branding(b.title.takeIf { s.daTitles }, b.thumbnail.takeIf { s.daThumbnails })
+    val b by produceState(initial, video.id, s.daServer, s.daThumbServer) {
+        value = runCatching { c.deArrow.branding(s.daServer, s.daThumbServer, video.id) }
+            .getOrElse { Branding(null, DeArrow.autoThumbnailUrl(s.daThumbServer, video.id)) }
+    }
+    val allowThumb = s.daThumbnails && !video.isLive && !video.isUpcoming && !b.keepOriginalThumbnail
+    return Branding(
+        title = b.title.takeIf { s.daTitles },
+        thumbnail = b.thumbnail.takeIf { allowThumb },
+        keepOriginalThumbnail = b.keepOriginalThumbnail,
+    )
 }
 
 @Composable
@@ -85,17 +114,22 @@ fun VideoThumbnail(
     overlay: @Composable BoxScope.() -> Unit = {},
 ) {
     val extra = StreamTubeTheme.extra
+    val candidates = remember(video.id, video.thumbnail, video.isLive, video.isUpcoming, video.isShort, thumbnailOverride) {
+        thumbnailCandidates(video, thumbnailOverride)
+    }
+    var idx by remember(candidates) { mutableIntStateOf(0) }
     Box(modifier.aspectRatio(16f / 9f).clip(shape).background(extra.skeleton)) {
         AsyncImage(
-            model = thumbnailOverride ?: video.thumbnail,
+            model = candidates.getOrNull(idx),
             contentDescription = null,
             contentScale = ContentScale.Crop,
+            onError = { if (idx + 1 < candidates.size) idx++ },
             modifier = Modifier.fillMaxSize(),
         )
         if (showBadges) {
             val badge = when {
-                video.isLive -> "LIVE"
-                video.isUpcoming -> "UPCOMING"
+                video.isLive -> stringResource(R.string.meta_live_badge)
+                video.isUpcoming -> stringResource(R.string.meta_upcoming_badge)
                 video.durationSec > 0 -> Format.duration(video.durationSec)
                 video.isShort -> "SHORTS"
                 else -> null
@@ -124,9 +158,10 @@ fun VideoThumbnail(
     }
 }
 
+@Composable
 private fun metaLine(v: VideoItem, hideViews: Boolean, includeChannel: Boolean): String {
-    val views = if (hideViews) null else if (v.isLive) Format.watching(v.viewCount) else Format.views(v.viewCount)
-    val time = if (v.isLive) null else v.uploadedAt?.let { Format.relative(it) } ?: v.uploadedText
+    val views = if (hideViews) null else if (v.isLive) Format.watching(LocalResources.current, v.viewCount) else Format.views(LocalResources.current, v.viewCount)
+    val time = if (v.isLive) null else Format.uploadTime(LocalResources.current, v.uploadedAt, v.uploadedText)
     return Format.meta(if (includeChannel) v.channelName else null, views, time)
 }
 
@@ -146,10 +181,11 @@ fun VideoCard(
     val branding = rememberBranding(video)
     val rounded = s.roundedThumbnails && !edgeToEdge
     Column(
-        modifier.fillMaxWidth().combinedClickable(
+        modifier.fillMaxWidth().padding(bottom = 14.dp).pressable(
             onClick = { if (video.isShort && !s.shortsInRegularPlayer) actions.openShort(video) else actions.playVideo(video, queue) },
             onLongClick = { actions.showVideoMenu(video) },
-        ).padding(bottom = 20.dp)
+            sink = 0.975f, corner = 16.dp,
+        ).padding(bottom = 6.dp)
     ) {
         VideoThumbnail(
             video,
@@ -229,9 +265,10 @@ fun VideoRow(
     Row(
         modifier.fillMaxWidth()
             .background(if (highlighted) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else Color.Transparent)
-            .combinedClickable(
+            .pressable(
                 onClick = onClick ?: { if (video.isShort && !s.shortsInRegularPlayer && queue == null) actions.openShort(video) else actions.playVideo(video, queue, queueTitle) },
                 onLongClick = { actions.showVideoMenu(video, playlistId, fromHistory) },
+                sink = 0.98f, corner = 10.dp,
             )
             .padding(start = 12.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.Top,
@@ -271,20 +308,28 @@ fun ShortCard(video: VideoItem, list: List<VideoItem>, modifier: Modifier = Modi
     val branding = rememberBranding(video)
     Box(
         modifier.aspectRatio(9f / 16f).clip(RoundedCornerShape(10.dp)).background(StreamTubeTheme.extra.skeleton)
-            .combinedClickable(
+            .pressable(
                 onClick = { if (s.shortsInRegularPlayer) actions.playVideo(video) else actions.openShort(video, list) },
                 onLongClick = { actions.showVideoMenu(video) },
+                sink = 0.96f, highlight = false,
             )
     ) {
+        val candidates = remember(video.id, video.thumbnail, branding.thumbnail) {
+            listOfNotNull(branding.thumbnail, "https://i.ytimg.com/vi/${video.id}/oar2.jpg", video.thumbnail.takeIf { it.isNotBlank() }).distinct()
+        }
+        var idx by remember(candidates) { mutableIntStateOf(0) }
         AsyncImage(
-            model = branding.thumbnail ?: "https://i.ytimg.com/vi/${video.id}/oar2.jpg",
-            contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize(),
+            model = candidates.getOrNull(idx),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            onError = { if (idx + 1 < candidates.size) idx++ },
+            modifier = Modifier.fillMaxSize(),
         )
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.55f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.75f))))
         Column(Modifier.align(Alignment.BottomStart).padding(10.dp)) {
             Text(branding.title ?: video.title, color = Color.White, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (!s.hideViewCounts && video.viewCount >= 0) {
-                Text(Format.views(video.viewCount), color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodySmall)
+                Text(Format.views(LocalResources.current, video.viewCount), color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodySmall)
             }
         }
     }
@@ -295,7 +340,7 @@ fun ChannelRow(channel: ChannelItem, modifier: Modifier = Modifier, subscribed: 
     val actions = LocalActions.current
     val s = LocalSettings.current
     Row(
-        modifier.fillMaxWidth().combinedClickable(onClick = { actions.openChannel(channel.url, channel.name) })
+        modifier.fillMaxWidth().pressable(onClick = { actions.openChannel(channel.url, channel.name) }, sink = 0.98f, corner = 10.dp)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -307,8 +352,8 @@ fun ChannelRow(channel: ChannelItem, modifier: Modifier = Modifier, subscribed: 
                 if (channel.verified) VerifiedBadge()
             }
             val meta = Format.meta(
-                if (s.hideSubscriberCounts) null else Format.subscribers(channel.subscribers),
-                channel.videoCount.takeIf { it > 0 }?.let { "$it videos" },
+                if (s.hideSubscriberCounts) null else Format.subscribers(LocalResources.current, channel.subscribers),
+                channel.videoCount.takeIf { it > 0 }?.let { Format.videos(LocalResources.current, it.toLong()) },
             )
             if (meta.isNotBlank()) Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (subscribed != null && onToggleSubscribe != null) {
@@ -329,7 +374,7 @@ fun VerifiedBadge() {
 fun PlaylistRow(playlist: PlaylistItem, modifier: Modifier = Modifier) {
     val actions = LocalActions.current
     Row(
-        modifier.fillMaxWidth().combinedClickable(onClick = { actions.openPlaylist(playlist.url) }).padding(horizontal = 12.dp, vertical = 6.dp),
+        modifier.fillMaxWidth().pressable(onClick = { actions.openPlaylist(playlist.url) }, sink = 0.98f, corner = 10.dp).padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.Top,
     ) {
         PlaylistThumb(playlist.thumbnail, playlist.count, Modifier.width(168.dp))
@@ -370,13 +415,37 @@ fun SubscribeButton(subscribed: Boolean, onClick: () -> Unit, compact: Boolean =
     val extra = StreamTubeTheme.extra
     val bg by androidx.compose.animation.animateColorAsState(if (subscribed) extra.chip else extra.subscribe, label = "subBg")
     val fg by androidx.compose.animation.animateColorAsState(if (subscribed) MaterialTheme.colorScheme.onSurface else extra.onSubscribe, label = "subFg")
-    androidx.compose.material3.Surface(onClick = onClick, shape = RoundedCornerShape(18.dp), color = bg, contentColor = fg) {
-        androidx.compose.animation.AnimatedContent(subscribed, label = "sub") { sub ->
-            Text(
-                if (sub) "Subscribed" else "Subscribe",
-                style = MaterialTheme.typography.labelLarge,
-                modifier = Modifier.padding(horizontal = if (compact) 14.dp else 16.dp, vertical = if (compact) 6.dp else 8.dp),
-            )
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    // Subscribing turns the dark pill into a grey one with a bell, and the width follows.
+    androidx.compose.material3.Surface(
+        shape = RoundedCornerShape(18.dp), color = bg, contentColor = fg,
+        modifier = Modifier.pressable(
+            onClick = {
+                if (!subscribed) haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                onClick()
+            },
+            sink = 0.94f, corner = 18.dp, highlight = false,
+        ),
+    ) {
+        Row(
+            Modifier.animateContentSize(spring(stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow))
+                .padding(horizontal = if (compact) 14.dp else 16.dp, vertical = if (compact) 6.dp else 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            androidx.compose.animation.AnimatedVisibility(
+                subscribed,
+                enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.scaleIn(initialScale = 0.4f),
+                exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(90)),
+            ) {
+                Icon(Icons.Outlined.NotificationsNone, null, Modifier.padding(end = 6.dp).size(if (compact) 16.dp else 18.dp))
+            }
+            androidx.compose.animation.AnimatedContent(
+                subscribed,
+                transitionSpec = { androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(160)).togetherWith(androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(90))) },
+                label = "sub",
+            ) { sub ->
+                Text(if (sub) stringResource(R.string.action_subscribed) else stringResource(R.string.action_subscribe), style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            }
         }
     }
 }

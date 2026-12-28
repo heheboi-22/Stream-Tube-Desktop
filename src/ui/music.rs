@@ -138,6 +138,16 @@ pub fn scroll_volume(ev: &ScrollEvent, cx: &mut App) {
 /// One wheel event over a volume control: steps the volume of `target` and keeps
 /// the wheel from scrolling whatever lies behind the control. Returns whether the
 /// volume was set.
+/// One wheel notch over a control: +1 up, -1 down, None between notches.
+pub fn wheel_notch(ev: &ScrollEvent) -> Option<f64> {
+    WHEEL_ACC.with(|cell| {
+        let mut acc = cell.get();
+        let step = wheel_step(ev.delta, &mut acc);
+        cell.set(acc);
+        step.map(f64::signum)
+    })
+}
+
 pub fn scroll_volume_of(ev: &ScrollEvent, target: &Entity<Player>, cx: &mut App) -> bool {
     let delta = WHEEL_ACC.with(|cell| {
         let mut acc = cell.get();

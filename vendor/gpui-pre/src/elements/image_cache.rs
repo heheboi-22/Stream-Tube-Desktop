@@ -23,6 +23,7 @@ pub fn image_cache(image_cache_provider: impl ImageCacheProvider) -> ImageCacheE
 #[derive(Clone)]
 pub struct AnyImageCache {
     image_cache: AnyEntity,
+    peek_fn: fn(&AnyEntity, &Resource, &App) -> Option<Result<Arc<RenderImage>, ImageCacheError>>,
     load_fn: fn(
         image_cache: &AnyEntity,
         resource: &Resource,
@@ -35,12 +36,19 @@ impl<I: ImageCache> From<Entity<I>> for AnyImageCache {
     fn from(image_cache: Entity<I>) -> Self {
         Self {
             image_cache: image_cache.into_any(),
+            peek_fn: |entity, resource, cx| {
+                entity.clone().downcast::<I>().unwrap().read(cx).peek(resource)
+            },
             load_fn: any_image_cache::load::<I>,
         }
     }
 }
 
 impl AnyImageCache {
+    pub(crate) fn peek(&self, resource: &Resource, cx: &App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        (self.peek_fn)(&self.image_cache, resource, cx)
+    }
+
     /// Load an image given a resource
     /// returns the result of loading the image if it has finished loading, or None if it is still loading
     pub fn load(
@@ -195,6 +203,12 @@ impl ImageCacheItem {
 /// An object that can handle the caching and unloading of images.
 /// Implementations of this trait should ensure that images are removed from all windows when they are no longer needed.
 pub trait ImageCache: 'static {
+    /// Read a completed result for fixed-size layout without starting a fetch
+    /// or making an offscreen entry recent. Include errors for fallback layout.
+    fn peek(&self, _resource: &Resource) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        None
+    }
+
     /// Load an image given a resource
     /// returns the result of loading the image if it has finished loading, or None if it is still loading
     fn load(

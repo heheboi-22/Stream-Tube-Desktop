@@ -6125,7 +6125,7 @@ checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "streamtube"
-version = "1.0.7"
+version = "1.2.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6138,6 +6138,8 @@ dependencies = [
  "image",
  "libloading 0.9.1",
  "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "open",
  "parking_lot",
  "rand 0.9.5",

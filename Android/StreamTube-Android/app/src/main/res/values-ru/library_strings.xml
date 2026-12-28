@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="library_history">История</string>
+    <string name="library_view_all">Все</string>
+    <string name="library_history_empty">Здесь будут появляться просмотренные видео.</string>
+    <string name="library_history_paused">История просмотров приостановлена.</string>
+    <string name="library_more_actions">Ещё действия</string>
+    <string name="library_playlists">Плейлисты</string>
+    <string name="library_new">Создать</string>
+    <string name="library_downloads">Загрузки</string>
+    <string name="library_subscriptions">Подписки</string>
+    <string name="library_new_playlist">Новый плейлист</string>
+    <string name="library_create">Создать</string>
+    <string name="library_playlist_created">Плейлист «%1$s» создан</string>
+    <string name="library_open">Открыть</string>
+    <string name="library_not_signed_in">Вы не вошли в аккаунт</string>
+    <string name="library_manage_account">Управление аккаунтом</string>
+    <string name="library_sign_in_prompt">Войдите, чтобы ставить отметки «Нравится», подписываться и комментировать ›</string>
+    <string name="playlist_watch_later">Посмотреть позже</string>
+    <string name="playlist_liked_videos">Понравившиеся видео</string>
+    <string name="playlist_private">Приватный</string>
+    <string name="playlist_private_auto">Приватный • Авто</string>
+    <plurals name="library_files">
+        <item quantity="one">%1$d файл</item>
+        <item quantity="few">%1$d файла</item>
+        <item quantity="many">%1$d файлов</item>
+        <item quantity="other">%1$d файла</item>
+    </plurals>
+    <plurals name="library_channels">
+        <item quantity="one">%1$d канал</item>
+        <item quantity="few">%1$d канала</item>
+        <item quantity="many">%1$d каналов</item>
+        <item quantity="other">%1$d канала</item>
+    </plurals>
+</resources>

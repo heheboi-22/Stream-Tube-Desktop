@@ -269,6 +269,9 @@ pub(crate) fn return_to_player_tab(route: Route, player: &Entity<Player>, window
         _ => None,
     };
     app.update(cx, |a, cx| {
+        if a.scroll_to_player(cx) {
+            return;
+        }
         let owns = |t: &Tab| t.player.as_ref() == Some(player) || video.as_ref().is_some_and(|v| matches!(&t.route, Route::Watch { id, .. } if id == v));
         let current_owns = a.tabs.get(a.active_tab).and_then(|t| t.player.as_ref()) == Some(player)
             || video.as_ref().is_some_and(|v| matches!(&a.route, Route::Watch { id, .. } if id == v));
@@ -460,7 +463,10 @@ pub fn play_next(window: &mut Window, cx: &mut App) {
         return;
     }
     if let Some(v) = p.read(cx).autoplay_next.clone() {
-        navigate(Route::Watch { id: v.id, playlist: None, start: None }, window, cx);
+        let route = Route::Watch { id: v.id, playlist: None, start: None };
+        // This also runs from AppView::on_key; updating AppView before the key
+        // handler returns would hit GPUI's double-lease panic (#693).
+        window.defer(cx, move |window, cx| navigate(route, window, cx));
     }
 }
 
@@ -473,9 +479,13 @@ pub fn play_previous(window: &mut Window, cx: &mut App) {
         return;
     }
     match p.update(cx, |p, _| p.take_played_before()) {
-        Some(v) => navigate(Route::Watch { id: v.id, playlist: None, start: None }, window, cx),
+        Some(v) => {
+            let route = Route::Watch { id: v.id, playlist: None, start: None };
+            // See play_next: the Shift+P handler still holds AppView.
+            window.defer(cx, move |window, cx| navigate(route, window, cx));
+        }
         None => p.update(cx, |p, cx| {
-            p.seek_to(0.0);
+            p.seek_to_start();
             cx.notify();
         }),
     }
@@ -494,11 +504,40 @@ pub struct MenuItem {
     pub divider: bool,
     /// opens another menu: drawn with a chevron at the end
     pub submenu: bool,
+    /// where the player's right-click menu puts it
+    pub place: MenuPlace,
 }
+
+/// The player menu's three places: a row of tiles for the actions used most, the
+/// list, and the "More options" page for the rest.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum MenuPlace {
+    Quick,
+    #[default]
+    List,
+    More,
+}
+
+/// The player menu shows its "More options" page.
+#[derive(Default)]
+pub struct PlayerMenuMore(pub bool);
+impl Global for PlayerMenuMore {}
 
 impl MenuItem {
     pub fn new(icon: &'static str, label: impl Into<SharedString>, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Self { icon, label: label.into(), action: Arc::new(f), checked: None, divider: false, submenu: false }
+        Self { icon, label: label.into(), action: Arc::new(f), checked: None, divider: false, submenu: false, place: MenuPlace::List }
+    }
+
+    /// a tile in the player menu's top row
+    pub fn quick(mut self) -> Self {
+        self.place = MenuPlace::Quick;
+        self
+    }
+
+    /// on the player menu's "More options" page
+    pub fn more(mut self) -> Self {
+        self.place = MenuPlace::More;
+        self
     }
 
     pub fn submenu(mut self) -> Self {
@@ -544,6 +583,7 @@ pub fn open_menu(pos: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, 
 /// Opens the video's right-click menu, styled like youtube.com's player menu.
 pub fn open_player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut App) {
     cx.set_global(MenuWindow(Some(window.window_handle())));
+    cx.set_global(PlayerMenuMore(false));
     cx.set_global(OpenMenu(Some((pos, MenuContent::Player(items)))));
     cx.refresh_windows();
 }
@@ -896,6 +936,10 @@ mod tab_playback_smoke {
         anyhow::bail!("The test video did not reach {at}s");
     }
 
+    fn video_off(playback: &Entity<Player>, cx: &App) -> bool {
+        playback.read(cx).mpv().and_then(|p| p.get_string("vid")).as_deref() == Some("no")
+    }
+
     #[::core::prelude::v1::test]
     #[ignore = "starts native windows and plays public YouTube videos"]
     fn tabs_keep_playing_and_pip_stays_with_its_tab() {
@@ -933,9 +977,20 @@ mod tab_playback_smoke {
                     });
                     wait_for_playback(&second, 0.5, cx).await?;
                     wait_for_playback(&first, first_time + 0.5, cx).await?;
-                    cx.update(|cx| anyhow::Result::<()>::Ok({
+                    cx.update(|cx| {
                         anyhow::ensure!(first != second, "tabs reused one player");
-                        anyhow::ensure!(first.read(cx).mpv().and_then(|p| p.get_string("vid")).as_deref() == Some("no"), "background player still decodes video");
+                        anyhow::ensure!(!video_off(&first, cx), "the background tab lost its picture at once (#707)");
+                        Ok(())
+                    })?;
+                    // The picture is dropped once the tab has been in the background for a minute.
+                    let mut dropped = false;
+                    for _ in 0..75 {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        dropped = cx.update(|cx| video_off(&first, cx));
+                        if dropped { break; }
+                    }
+                    anyhow::ensure!(dropped, "background player still decodes video");
+                    cx.update(|cx| anyhow::Result::<()>::Ok({
                         window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.switch_tab(0, w, cx)))?;
                         crate::ui::pip::open(cx);
                         window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.switch_tab(1, w, cx)))?;
@@ -1066,6 +1121,47 @@ mod watch_page_live {
         expand_from_another_tab(true);
     }
 
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn scrolling_past_the_video_shows_the_mini_player() {
+        use crate::ui::slot::{MiniSlot, dismiss_scroll_mini, scroll_mini};
+        run_app(size(px(1280.), px(800.)), |s| { s.auto_pip = false; s.scroll_mini_player = true; }, async move |window, app, cx| {
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: Some(5.) }, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                if cx.update(|cx| p.read(cx).time > 5.5) { break; }
+            }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let scroll = async |y: f32, cx: &mut AsyncApp| {
+                cx.update(|cx| {
+                    let page = app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().unwrap();
+                    page.update(cx, |page, cx| { page.scroll_to(px(-y)); cx.notify(); });
+                });
+                cx.background_executor().timer(Duration::from_millis(600)).await;
+                cx.update(|cx| scroll_mini(cx))
+            };
+            anyhow::ensure!(!scroll(0., cx).await, "shown at the top");
+            anyhow::ensure!(!scroll(100., cx).await, "shown while the video is still partly visible");
+            anyhow::ensure!(scroll(900., cx).await, "not shown after scrolling past the video");
+            anyhow::ensure!(cx.update(|cx| cx.global::<MiniSlot>().0.get()).is_some(), "the mini player was not drawn");
+            // expand: scrolls back up instead of reloading the page
+            window.update(cx, |_, w, cx| super::return_to_player_tab(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: None }, &p, w, cx))?;
+            cx.background_executor().timer(Duration::from_millis(600)).await;
+            anyhow::ensure!(!cx.update(|cx| scroll_mini(cx)), "expand did not scroll back to the video");
+            // close: hidden, still playing, back after the video has been seen again
+            anyhow::ensure!(scroll(900., cx).await, "not shown the second time");
+            anyhow::ensure!(cx.update(|cx| dismiss_scroll_mini(cx)), "close did nothing");
+            anyhow::ensure!(!scroll(950., cx).await, "came back while still scrolled down");
+            anyhow::ensure!(cx.update(|cx| !p.read(cx).paused && p.read(cx).video.is_some()), "closing stopped the video");
+            anyhow::ensure!(!scroll(0., cx).await);
+            anyhow::ensure!(scroll(900., cx).await, "did not come back after closing");
+            cx.update(|_| store::update_settings(|s| s.scroll_mini_player = false));
+            anyhow::ensure!(!scroll(950., cx).await, "shown with the setting off");
+            Ok(())
+        });
+    }
+
     fn history_count() -> i64 {
         store::db().lock().query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0)).unwrap_or(-1)
     }
@@ -1184,6 +1280,35 @@ mod watch_page_live {
             anyhow::ensure!(b.1.as_deref() == Some("no"), "muted at 2x");
             let moved = b.2.zip(a.2).map(|(b, a)| b - a).unwrap_or(0.);
             anyhow::ensure!(moved > 3.0, "the audio clock moved {moved:.2}s in 2s at 2x");
+            Ok(())
+        });
+    }
+
+    /// The video's right-click menu: five tiles, the everyday rows, and the rest
+    /// on its "More options" page, which it opens and leaves without closing.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn the_player_menu_puts_the_rest_behind_more_options() {
+        run_app(size(px(1280.), px(800.)), |s| s.volume = 0., async move |window, app, cx| {
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: Some(20.) }, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                if cx.update(|cx| p.read(cx).time > 20.5) { break; }
+            }
+            let items = cx.update(|cx| crate::player::view::context_items(&p, false, cx));
+            let names = |place: MenuPlace| items.iter().filter(|i| i.place == place).map(|i| i.label.to_string()).collect::<Vec<_>>();
+            let (quick, list, more) = (names(MenuPlace::Quick), names(MenuPlace::List), names(MenuPlace::More));
+            eprintln!("tiles {quick:?}\nlist {list:?}\nmore {more:?}");
+            anyhow::ensure!(quick == ["Loop", "Miniplayer", "Screenshot", "Music mode", "Fill the window"], "tiles {quick:?}");
+            anyhow::ensure!(list == ["Copy video URL", "Copy video URL at current time", "Stats for nerds", "Open in external player"], "list {list:?}");
+            anyhow::ensure!(more.len() >= 8 && more[0].starts_with("Mark A"), "more {more:?}");
+            window.update(cx, |_, w, cx| open_player_menu(point(px(400.), px(300.)), items.clone(), w, cx))?;
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            anyhow::ensure!(cx.update(|cx| cx.global::<OpenMenu>().0.is_some() && !cx.global::<PlayerMenuMore>().0), "menu didn't open on its first page");
+            cx.update(|cx| { cx.set_global(PlayerMenuMore(true)); cx.refresh_windows(); });
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            anyhow::ensure!(cx.update(|cx| cx.global::<OpenMenu>().0.is_some()), "the More page closed the menu");
             Ok(())
         });
     }
@@ -1355,6 +1480,7 @@ impl Render for Shell {
             Route::Shorts(_) => true,
             _ => false,
         };
+        let has_slot = has_slot && !crate::ui::slot::scroll_mini(cx);
         let clip = cx.global::<crate::ui::slot::PageClip>().0.clone();
         let main = has_slot.then(|| crate::ui::pip::main_surface(&a.main_view, cx).clip(clip.clone()));
         // only over a thumbnail drawn on this page (the slot is cleared when a
@@ -1387,6 +1513,9 @@ pub struct AppView {
     tabs: Vec<Tab>,
     active_tab: usize,
     next_tab_id: u64,
+    /// Tabs opened in the background from the current tab, so the next one goes
+    /// after them, in the order they were opened, like a browser: (tab id, count)
+    bg_opened: (u64, usize),
     independent_tab_playback: bool,
     pub route: Route,
     /// space is down: released quickly it toggles pause, held it plays at 2x
@@ -1513,6 +1642,19 @@ impl AppView {
         }
         p.update(cx, |p, cx| p.stop(cx));
         self.explicit_miniplayer = false;
+    }
+
+    /// From the scroll mini player, "back to the video" is just a scroll up.
+    fn scroll_to_player(&mut self, cx: &mut Context<Self>) -> bool {
+        if !crate::ui::slot::scroll_mini(cx) {
+            return false;
+        }
+        let Ok(page) = self.page.clone().downcast::<super::pages::watch::WatchPage>() else { return false };
+        page.update(cx, |page, cx| {
+            page.scroll_to(px(0.));
+            cx.notify();
+        });
+        true
     }
 
     fn mini_video(player: &Player) -> Option<&VideoItem> {
@@ -1745,6 +1887,13 @@ impl AppView {
         }).detach();
         crate::perf::mark("start page");
         crate::updater::check_on_startup(cx);
+        #[cfg(windows)]
+        if store::started_by_autostart() {
+            // started at sign-in: go straight to the notification area
+            window.on_next_frame(|window, _| {
+                window.on_next_frame(|window, _| { crate::tray::hide_now(window); });
+            });
+        }
         if let Route::Search(q) = &start {
             let q = q.clone();
             search.update(cx, |st, cx| st.set_value(q, window, cx));
@@ -1788,6 +1937,7 @@ impl AppView {
             tabs,
             active_tab,
             next_tab_id,
+            bg_opened: (0, 0),
             independent_tab_playback,
             had_mini_video: false,
             route: start,
@@ -2382,6 +2532,8 @@ impl AppView {
             self.history.remove(0);
         }
         self.forward.clear();
+        // a new page starts a new run of background tabs
+        self.bg_opened = (0, 0);
         window.set_window_title(&format!("{} - {}", self.route.title(), crate::APP_NAME));
         window.focus(&self.focus, cx);
         cx.notify();
@@ -2401,9 +2553,13 @@ impl AppView {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        // right after the current tab, like a browser
-        let at = self.active_tab + 1;
+        // right after the current tab, like a browser; tabs opened in the
+        // background one after another line up in the order they were opened
+        let current = self.tabs.get(self.active_tab).map(|t| t.id).unwrap_or(0);
+        let after = if !switch && self.bg_opened.0 == current { self.bg_opened.1 } else { 0 };
+        let at = (self.active_tab + 1 + after).min(self.tabs.len());
         self.tabs.insert(at, Tab::new(id, route, false));
+        self.bg_opened = if switch { (0, 0) } else { (current, after + 1) };
         if switch {
             self.switch_tab(at, window, cx);
         } else {
@@ -2543,6 +2699,7 @@ impl AppView {
     }
 
     pub fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.bg_opened = (0, 0);
         if self.tabs.len() < 2 || index >= self.tabs.len() || self.tabs[index].pinned {
             return;
         }
@@ -2820,6 +2977,10 @@ impl AppView {
                 self.remember_tab_video(&id, cx);
             }
             self.forward.push((cur_r, cur_p));
+            // back on History after watching: bring YouTube's list up to date
+            if self.route == Route::History {
+                super::history::refresh_current(cx, true);
+            }
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
                 toggle_fullscreen(window, cx);
             }
@@ -3608,7 +3769,7 @@ impl AppView {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(56.))
+            .h(rems(3.5))
             .pl_4()
             .bg(p.bg)
             .child(
@@ -3636,9 +3797,15 @@ impl AppView {
                             .when(!can_forward, |d| d.opacity(0.35))
                             .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
                     )
+                    .when(roomy, |d| d.child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx)))))
+                    // like a browser's home button, after reload: back to the home page
+                    .child(
+                        icon_button("home", "house", cx)
+                            .tooltip(|window, cx| component::tooltip::Tooltip::new(t("Home")).build(window, cx))
+                            .on_click(|_, window, cx| navigate(Route::Home, window, cx)),
+                    )
                     .when(roomy, |d| {
-                        d.child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
-                            .child(
+                        d.child(
                                 icon_button("new-tab", "plus", cx)
                                     .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
                             )
@@ -3690,7 +3857,7 @@ impl AppView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(64.))
+                            .w(rems(4.))
                             .h_10()
                             .rounded_r_full()
                             .border_1()
@@ -3712,9 +3879,9 @@ impl AppView {
                                     .id("suggestions")
                                     .when(cfg!(target_os = "linux"), |d| d.occlude())
                                     .absolute()
-                                    .top(px(44.))
+                                    .top(rems(2.75))
                                     .left_0()
-                                    .right(px(64.))
+                                    .right(rems(4.))
                                     .py_2()
                                     .rounded_xl()
                                     .bg(p.surface2)
@@ -3973,7 +4140,7 @@ impl AppView {
                         .when(active, |d| d.bg(p.chip))
                         .hover(move |s| s.bg(p.hover))
                         .child(icon(ic).size_5().text_color(if active { p.accent } else { p.text }))
-                        .child(div().w_full().truncate().text_center().text_size(px(10.)).text_color(p.text).child(label)),
+                        .child(div().w_full().truncate().text_center().text_size(px(10.)).text_color(p.text).child(t(label))),
                     r,
                     None,
                     cx,
@@ -4003,14 +4170,14 @@ impl AppView {
                 .items_center()
                 .gap_5()
                 .px_3()
-                .h(px(38.))
+                .h(rems(2.375))
                 .rounded_lg()
                 .cursor_pointer()
                 .text_sm()
                 .text_color(p.text)
                 .when(active, |d| d.bg(p.chip).font_weight(FontWeight::MEDIUM))
                 .hover(move |s| s.bg(p.hover))
-                .child(div().flex().flex_none().items_center().justify_center().size(px(24.)).child(lead))
+                .child(div().flex().flex_none().items_center().justify_center().size(rems(1.5)).child(lead))
                 .child(div().flex_1().min_w_0().truncate().child(label))
         };
         let ic = |name: &str, active: bool| -> AnyElement {
@@ -4039,7 +4206,7 @@ impl AppView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(232.))
+            .w(rems(16.))
             .h_full()
             .px_2()
             .pt_1()
@@ -4050,7 +4217,7 @@ impl AppView {
             .child(entry("s-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, cx))
             .child(sep())
             .child(Self::bind_sidebar_nav(
-                heading("You").id("s-you").cursor_pointer().rounded_lg().h(px(38.)).hover(move |s| s.bg(p.hover)).child(icon("chevron-right").size_4().text_color(p.text)),
+                heading("You").id("s-you").cursor_pointer().rounded_lg().h(rems(2.375)).hover(move |s| s.bg(p.hover)).child(icon("chevron-right").size_4().text_color(p.text)),
                 Route::Library,
                 None,
                 cx,
@@ -4220,7 +4387,7 @@ impl AppView {
         let p = pal(cx);
         let pl = player(cx);
         let video = Self::mini_video(pl.read(cx))?.clone();
-        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) && !crate::ui::slot::scroll_mini(cx) {
             return None;
         }
         let id = video.id.clone();
@@ -4263,7 +4430,7 @@ impl AppView {
                         .cursor_grab()
                         .on_mouse_down(MouseButton::Left, start(false))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if std::mem::take(&mut this.mini_dragged) {
+                            if std::mem::take(&mut this.mini_dragged) || this.scroll_to_player(cx) {
                                 return;
                             }
                             let route = if is_short && !store::settings_snapshot().shorts_in_player {
@@ -4430,7 +4597,7 @@ impl AppView {
             body = body.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text2).child(t("WHAT'S NEW"))).child(
                 div()
                     .id("upd-notes")
-                    .when(notes.len() > 280, |d| d.h(px(230.)))
+                    .when(notes.len() > 280, |d| d.h(px(if has_installer { 186. } else { 230. })))
                     .flex_none()
                     .overflow_y_scroll()
                     .pr_2()
@@ -4483,6 +4650,37 @@ impl AppView {
                     .child(div().text_xs().text_color(p.text2).child(format!("{} restarts by itself when it's done.", crate::APP_NAME))),
             );
             return div().flex().flex_col().child(hero).child(body).into_any_element();
+        }
+        if has_installer {
+            let on = store::settings_snapshot().delete_installer_after_update;
+            body = body.child(
+                div()
+                    .id("upd-delete-installer")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(p.text2)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(p.text))
+                    .child(
+                        div()
+                            .size(px(18.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if on { p.accent } else { p.text2 })
+                            .when(on, |d| d.bg(p.accent).child(icon("check").size(px(14.)).text_color(white()))),
+                    )
+                    .child(t("Delete downloaded installer after update"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        store::update_settings(|s| s.delete_installer_after_update = !on);
+                        cx.notify();
+                    })),
+            );
         }
         body = body.child(
             div()
@@ -5140,7 +5338,7 @@ fn drag_gap(id: &'static str) -> Stateful<Div> {
     let gap = div()
         .id(id)
         .relative()
-        .h(px(56.))
+        .h(rems(3.5))
         .window_control_area(WindowControlArea::Drag)
         .child(control_rect(WindowControlArea::Drag));
     #[cfg(target_os = "linux")]
@@ -5164,8 +5362,8 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .flex_none()
             .items_center()
             .justify_center()
-            .w(px(46.))
-            .h(px(56.))
+            .w(rems(2.875))
+            .h(rems(3.5))
             .relative()
             .text_color(p.text)
             .window_control_area(area)
@@ -5371,7 +5569,8 @@ pub(crate) fn menu_element(window: &Window, cx: &App) -> Option<AnyElement> {
     let max_h = (window.viewport_size().height - px(16.)).max(px(80.));
     let (pos, content) = cx.global::<OpenMenu>().0.clone()?;
     if let MenuContent::Player(items) = content {
-        return Some(player_menu(pos, items, max_h));
+        let more = cx.try_global::<PlayerMenuMore>().is_some_and(|m| m.0);
+        return Some(player_menu(pos, items, more, max_h));
     }
     let body = match content {
         MenuContent::View(view) => view.into_any_element(),
@@ -5436,51 +5635,151 @@ pub(crate) fn menu_element(window: &Window, cx: &App) -> Option<AnyElement> {
     )
 }
 
-fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyElement {
+fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, more: bool, max_h: Pixels) -> AnyElement {
     let text = hsla(0., 0., 0.933, 1.);
-    let rows = items.into_iter().enumerate().map(move |(i, it)| {
-        let act = it.action.clone();
+    let dim = hsla(0., 0., 1., 0.62);
+    let line = || div().mx_3().my_1p5().h(px(1.)).bg(hsla(0., 0., 1., 0.14));
+    let close_and = |act: Arc<dyn Fn(&mut Window, &mut App)>| {
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            cx.set_global(OpenMenu(None));
+            act(window, cx);
+            cx.refresh_windows();
+        }
+    };
+    let set_page = |on: bool| {
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            cx.set_global(PlayerMenuMore(on));
+            cx.refresh_windows();
+        }
+    };
+    let row = |id: SharedString, icon_name: &'static str, label: SharedString| {
         div()
-            .when(it.divider, |d| d.child(div().mx_0().my_1().h(px(1.)).bg(hsla(0., 0., 1., 0.2))))
+            .id(id)
+            .flex()
+            .items_center()
+            .h(px(38.))
+            .mx_1p5()
+            .pr(px(12.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(text)
+            .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
+            .child(div().w(px(40.)).flex_none().flex().justify_center().child(icon(icon_name).size(px(18.)).text_color(text)))
+            .child(div().flex_1().min_w_0().pr_3().truncate().child(label))
+    };
+    let (quick, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|it| it.place == MenuPlace::Quick);
+    let (extra, list): (Vec<_>, Vec<_>) = rest.into_iter().partition(|it| it.place == MenuPlace::More);
+    let list_rows = |items: Vec<MenuItem>, prefix: &'static str| {
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(i, it)| {
+                div()
+                    .when(it.divider && i > 0, |d| d.child(line()))
+                    .child(
+                        row(SharedString::from(format!("{prefix}-{i}")), it.icon, it.label.clone())
+                            .when_some(it.checked, |d, on| d.child(menu_checkbox(on)))
+                            .on_click(close_and(it.action.clone())),
+                    )
+            })
+            .collect::<Vec<_>>()
+    };
+    let body = if more {
+        div()
             .child(
                 div()
-                    .id(SharedString::from(format!("pm-{i}")))
+                    .id("pm-back")
                     .flex()
                     .items_center()
                     .h(px(40.))
-                    .pr(px(15.))
+                    .mx_1p5()
+                    .rounded(px(8.))
                     .cursor_pointer()
                     .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(text)
                     .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
-                    .child(div().w(px(44.)).flex_none().flex().justify_center().child(icon(it.icon).size(px(20.)).text_color(text)))
-                    .child(div().flex_1().pr_4().child(it.label.clone()))
-                    .when_some(it.checked, |d, on| d.child(menu_checkbox(on)))
-                    .on_click(move |_, window, cx| {
-                        cx.set_global(OpenMenu(None));
-                        act(window, cx);
-                        cx.refresh_windows();
-                    }),
+                    .child(div().w(px(40.)).flex_none().flex().justify_center().child(icon("chevron-left").size(px(18.)).text_color(text)))
+                    .child(t("More options"))
+                    .on_click(set_page(false)),
             )
-    });
+            .child(line())
+            .children(list_rows(extra, "pmx"))
+            .into_any_element()
+    } else {
+        let has_extra = !extra.is_empty();
+        div()
+            .when(!quick.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .px_2()
+                        .pb_1()
+                        .children(quick.into_iter().enumerate().map(|(i, it)| {
+                            let on = it.checked == Some(true);
+                            div()
+                                .id(SharedString::from(format!("pmq-{i}")))
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .pt(px(10.))
+                                .pb(px(8.))
+                                .px_0p5()
+                                .rounded(px(10.))
+                                .cursor_pointer()
+                                .when(on, |d| d.bg(hsla(0., 0., 1., 0.16)))
+                                .hover(|s| s.bg(hsla(0., 0., 1., 0.12)))
+                                .child(icon(it.icon).size(px(20.)).text_color(text))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_center()
+                                        .text_size(px(11.))
+                                        .line_height(px(13.))
+                                        .text_color(if on { text } else { dim })
+                                        .child(it.label.clone()),
+                                )
+                                .on_click(close_and(it.action.clone()))
+                        })),
+                )
+                .child(line())
+            })
+            .children(list_rows(list, "pm"))
+            .when(has_extra, |d| {
+                d.child(line()).child(
+                    row("pm-more".into(), "ellipsis", SharedString::from(t("More options")))
+                        .child(icon("chevron-right").size(px(16.)).text_color(dim))
+                        .on_click(set_page(true)),
+                )
+            })
+            .into_any_element()
+    };
     deferred(
         anchored().position(pos).snap_to_window_with_margin(px(8.)).child(
             div()
                 .id("ctx-menu")
                 .occlude()
-                .w(px(270.))
+                .w(px(360.))
                 .max_h(max_h)
                 .overflow_y_scroll()
                 .py_2()
-                .rounded(px(12.))
+                .rounded(px(14.))
                 // youtube.com blurs what's behind its 60% black; without a blur, a darker fill keeps it readable
-                .bg(hsla(0., 0., 0.08, 0.9))
+                .bg(hsla(0., 0., 0.08, 0.92))
+                .border_1()
+                .border_color(hsla(0., 0., 1., 0.08))
+                .shadow_lg()
                 .on_mouse_down_out(|_, _, cx| {
                     cx.set_global(OpenMenu(None));
                     cx.refresh_windows();
                 })
-                .children(rows),
+                .child(body),
         ),
     )
     .with_priority(3)

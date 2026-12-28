@@ -73,7 +73,14 @@ class DownloadRepository(
 
     companion object {
         fun sanitize(name: String): String =
-            name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().take(120).ifBlank { "video" }
+            name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().take(120).let(::fitBytes).ifBlank { "video" }
+
+        /** File names are limited to 255 bytes; leaves room for the video's id and the extension. */
+        private fun fitBytes(name: String): String {
+            var end = name.length
+            while (name.substring(0, end).toByteArray().size > 200) end = name.offsetByCodePoints(end, -1)
+            return name.substring(0, end).trim()
+        }
 
         /** Inserts a pending entry in the public Downloads/StreamTube folder (Android 10+). */
         fun publicOutput(context: Context, fileName: String, mime: String): Uri? {

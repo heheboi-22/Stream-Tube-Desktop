@@ -1,10 +1,12 @@
 package com.streamtube.app.ui.screens.watch
 
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,7 +20,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -32,7 +33,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -50,6 +53,7 @@ import com.streamtube.app.data.services.Segment
 import com.streamtube.app.util.Format
 
 internal val SeekbarHeight = 24.dp
+private val PullUpDistance = 40.dp
 
 /**
  * The seek bar: played and buffered ranges, chapter gaps, SponsorBlock segments in their
@@ -67,11 +71,20 @@ fun Seekbar(
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
     scrubMs: Long? = null,
+    /** The finger went up from the bar while scrubbing: precise seeking takes over from here. */
+    onPullUp: (() -> Unit)? = null,
+    /** Sideways movement, in pixels, after [onPullUp]. */
+    onFineDrag: (Float) -> Unit = {},
+    /** The controls are hidden: only a thin line on the bottom edge, which takes no touches. */
+    resting: Boolean = false,
 ) {
+    val rest by animateFloatAsState(if (resting) 1f else 0f, label = "rest")
     val accent = MaterialTheme.colorScheme.primary
     val dur = durationMs.coerceAtLeast(1)
-    val scrub by rememberUpdatedState(scrubMs)
     val latestDur by rememberUpdatedState(dur)
+    val pullUp by rememberUpdatedState(onPullUp)
+    val fineDrag by rememberUpdatedState(onFineDrag)
+    val haptics = LocalHapticFeedback.current
     val thumbRadius by animateDpAsState(if (scrubMs != null) 8.dp else if (showThumb) 6.dp else 0.dp, label = "thumb")
     val trackHeight by animateDpAsState(if (scrubMs != null) 5.dp else 3.dp, label = "track")
 
@@ -79,23 +92,63 @@ fun Seekbar(
         modifier
             .fillMaxWidth()
             .height(SeekbarHeight)
-            .pointerInput(Unit) {
-                detectTapGestures { o -> onSeek((o.x / size.width * latestDur).toLong().coerceIn(0, latestDur)) }
+            .pointerInput(resting) {
+                if (!resting) detectTapGestures { o -> onSeek((o.x / size.width * latestDur).toLong().coerceIn(0, latestDur)) }
             }
-            .pointerInput(Unit) {
-                detectHorizontalDragGestures(
-                    onDragStart = { o -> onScrub((o.x / size.width * latestDur).toLong().coerceIn(0, latestDur)) },
-                    onDragEnd = { scrub?.let(onSeek); onScrub(null) },
-                    onDragCancel = { onScrub(null) },
-                    onHorizontalDrag = { change, _ ->
-                        change.consume()
-                        onScrub((change.position.x / size.width * latestDur).toLong().coerceIn(0, latestDur))
-                    },
-                )
+            .pointerInput(resting) {
+                if (!resting) awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    fun at(x: Float) = (x / size.width * latestDur).toLong().coerceIn(0, latestDur)
+                    var scrubbing = false
+                    var fine = false
+                    var last = down.position
+                    var finished = false
+                    var target = at(down.position.x)
+                    fun scrubTo(x: Float) { target = at(x); onScrub(target) }
+                    try {
+                        while (true) {
+                            // A drag sideways scrubs, and so does holding still.
+                            val event = if (scrubbing) awaitPointerEvent() else {
+                                val left = viewConfiguration.longPressTimeoutMillis - (android.os.SystemClock.uptimeMillis() - down.uptimeMillis)
+                                withTimeoutOrNull(left.coerceAtLeast(1)) { awaitPointerEvent() }
+                            }
+                            if (event == null) {
+                                scrubbing = true
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                scrubTo(last.x)
+                                continue
+                            }
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!scrubbing) {
+                                if (!change.pressed || change.isConsumed) break
+                                val moved = change.position - down.position
+                                if (kotlin.math.abs(moved.y) > viewConfiguration.touchSlop && kotlin.math.abs(moved.y) > kotlin.math.abs(moved.x)) break
+                                if (kotlin.math.abs(moved.x) > viewConfiguration.touchSlop) scrubbing = true
+                            }
+                            if (scrubbing) {
+                                change.consume()
+                                if (!change.pressed) { finished = true; break }
+                                if (!fine && pullUp != null && down.position.y - change.position.y > PullUpDistance.toPx()) {
+                                    fine = true
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    pullUp?.invoke()
+                                } else if (fine) fineDrag(change.position.x - last.x)
+                                else scrubTo(change.position.x)
+                            }
+                            last = change.position
+                        }
+                    } finally {
+                        // Precise seeking stays open after the finger is lifted.
+                        if (scrubbing && !fine) {
+                            if (finished) onSeek(target)
+                            onScrub(null)
+                        }
+                    }
+                }
             }
     ) {
         val h = trackHeight.toPx()
-        val y = size.height / 2 - h / 2
+        val y = (size.height / 2 - h / 2).let { it + (size.height - h - it) * rest }
         val w = size.width
         val shown = (scrubMs ?: positionMs).toFloat() / dur
         val gap = 2.dp.toPx()
@@ -142,7 +195,7 @@ fun ScrubPreview(
     showThumbnail: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val board = remember(storyboards) { storyboards.filter { it.frameWidth > 0 }.minByOrNull { kotlin.math.abs(it.frameWidth - 200) } }
+    val board = remember(storyboards) { storyboards.forPreview() }
     val chapter = chapters.lastOrNull { it.startSec * 1000 <= scrubMs }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         if (showThumbnail && board != null) {
@@ -159,7 +212,19 @@ fun ScrubPreview(
     }
 }
 
-private val sheetCache = mutableStateMapOf<String, ImageBitmap>()
+/** Preview sheets of the last few places looked at; each is over a megabyte. */
+private val sheetCache = android.util.LruCache<String, ImageBitmap>(12)
+
+internal suspend fun loadSheet(context: android.content.Context, url: String): ImageBitmap? {
+    sheetCache.get(url)?.let { return it }
+    val req = ImageRequest.Builder(context).data(url).allowHardware(false).memoryCachePolicy(coil3.request.CachePolicy.DISABLED).build()
+    val r = SingletonImageLoader.get(context).execute(req)
+    return (r as? SuccessResult)?.image?.toBitmap()?.asImageBitmap()?.also { sheetCache.put(url, it) }
+}
+
+/** The preview sheets whose frames are closest to the size they're shown at. */
+internal fun List<StoryboardSet>.forPreview(): StoryboardSet? =
+    filter { it.frameWidth > 0 && it.urls.isNotEmpty() }.minByOrNull { kotlin.math.abs(it.frameWidth - 200) }
 
 @Composable
 private fun StoryboardFrame(board: StoryboardSet, positionMs: Long, modifier: Modifier) {
@@ -169,16 +234,7 @@ private fun StoryboardFrame(board: StoryboardSet, positionMs: Long, modifier: Mo
     val inPage = index % perPage
     val url = board.urls.getOrNull(page)
     val context = LocalContext.current
-    val image by produceState(url?.let { sheetCache[it] }, url) {
-        if (url == null || sheetCache[url] != null) { value = url?.let { sheetCache[it] }; return@produceState }
-        val req = ImageRequest.Builder(context).data(url).allowHardware(false).build()
-        val r = SingletonImageLoader.get(context).execute(req)
-        if (r is SuccessResult) {
-            val bmp = r.image.toBitmap().asImageBitmap()
-            sheetCache[url] = bmp
-            value = bmp
-        }
-    }
+    val image by produceState(url?.let { sheetCache.get(it) }, url) { value = url?.let { loadSheet(context, it) } }
     val w = 160.dp
     val h = w * board.frameHeight / board.frameWidth.coerceAtLeast(1)
     Canvas(modifier.size(w, h).background(Color.Black)) {

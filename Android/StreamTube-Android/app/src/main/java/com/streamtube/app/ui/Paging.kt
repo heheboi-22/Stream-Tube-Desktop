@@ -86,13 +86,17 @@ class Pager<T>(
     }
 }
 
+/** YouTube's own words out of the extractor's `Got error UNPLAYABLE: "This video is not available"`. */
+fun youTubeReason(message: String): String =
+    Regex("^Got error \\w+: \"(.*)\"$", RegexOption.DOT_MATCHES_ALL).find(message)?.groupValues?.get(1) ?: message
+
 fun describe(e: Throwable): String {
     val name = e::class.java.simpleName
     return when {
         e is java.net.UnknownHostException || e is java.net.ConnectException -> "You're offline. Check your connection and try again."
         e is java.net.SocketTimeoutException -> "YouTube took too long to answer. Try again."
         name.contains("ReCaptcha") -> "YouTube is asking to confirm you're not a bot. Try again later or on another network."
-        name.contains("ContentNotAvailable") || name.contains("NotAvailable") -> e.message ?: "This content isn't available."
+        name.contains("ContentNotAvailable") || name.contains("NotAvailable") -> youTubeReason(e.message.orEmpty()).ifBlank { "This content isn't available." }
         e is java.io.IOException -> "Couldn't reach YouTube. Check your connection."
         else -> e.message?.takeIf { it.length < 160 } ?: "Something went wrong."
     }

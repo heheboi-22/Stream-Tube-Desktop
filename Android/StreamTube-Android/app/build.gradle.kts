@@ -14,6 +14,21 @@ val keystoreProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
+// Robolectric downloads its 209 MB android-all jar from Maven Central the first time a test
+// class starts; one transient error then fails every Robolectric class before any test runs.
+// Resolve the exact jar through Gradle (which caches it and retries like any dependency) and
+// point Robolectric at the local copy, so test execution never downloads anything (#526).
+val robolectricAndroidAll = configurations.create("robolectricAndroidAll") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+val robolectricDependencyDir = layout.buildDirectory.dir("robolectric-deps")
+val prepareRobolectricDependencies = tasks.register<Copy>("prepareRobolectricDependencies") {
+    from(robolectricAndroidAll)
+    into(robolectricDependencyDir)
+}
+val liveScreens = providers.gradleProperty("liveScreens").getOrElse("false")
+
 android {
     namespace = "com.streamtube.app"
     compileSdk = 36
@@ -22,8 +37,8 @@ android {
         applicationId = "com.streamtube.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.2.3"
+        versionCode = 9
+        versionName = "1.2.5"
         vectorDrawables { useSupportLibrary = true }
     }
 
@@ -91,6 +106,9 @@ android {
             all {
                 it.maxHeapSize = "4g"
                 it.systemProperty("robolectric.graphicsMode", "NATIVE")
+                it.systemProperty("robolectric.dependency.dir", robolectricDependencyDir.get().asFile.absolutePath)
+                it.systemProperty("streamtube.liveScreens", liveScreens)
+                it.dependsOn(prepareRobolectricDependencies)
             }
         }
     }
@@ -147,6 +165,11 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
     testImplementation(libs.robolectric)
+    // The SDK 36 jar that Robolectric 4.16 asks for; keep it out of the test classpath.
+    // When bumping Robolectric or adding a `@Config(sdk = ...)`, check its SdkConfig for the
+    // matching android-all-instrumented version and update this pin: dependency.dir has no
+    // Maven Central fallback, so a missing jar fails the test class immediately.
+    robolectricAndroidAll("org.robolectric:android-all-instrumented:16-robolectric-13921718-i7")
     testImplementation(libs.roborazzi)
     testImplementation(libs.roborazzi.compose)
     testImplementation(libs.roborazzi.junit)

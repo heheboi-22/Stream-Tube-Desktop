@@ -12,10 +12,12 @@ use gpui_util::ResultExt;
 use image::{ImageError, ImageFormat};
 use scheduler::Instant;
 use std::{
+    cell::Cell,
     fs,
     io::{self},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    rc::Rc,
     str::FromStr,
     sync::Arc,
     time::Duration,
@@ -186,6 +188,7 @@ impl StyledImage for Stateful<Img> {
 
 /// An image element.
 pub struct Img {
+    lazy: bool,
     interactivity: Interactivity,
     source: ImageSource,
     style: ImageStyle,
@@ -196,6 +199,7 @@ pub struct Img {
 #[track_caller]
 pub fn img(source: impl Into<ImageSource>) -> Img {
     Img {
+        lazy: false,
         interactivity: Interactivity::new(),
         source: source.into(),
         style: ImageStyle::default(),
@@ -204,6 +208,13 @@ pub fn img(source: impl Into<ImageSource>) -> Img {
 }
 
 impl Img {
+    /// For fixed-size resources with a cache implementing ImageCache::peek.
+    /// Only visible paints start downloads and update cache recency.
+    pub fn lazy(mut self) -> Self {
+        self.lazy = true;
+        self
+    }
+
     /// A list of all format extensions currently supported by this img element
     pub fn extensions() -> &'static [&'static str] {
         // This is the list in [image::ImageFormat::from_extension] + `svg`
@@ -250,6 +261,7 @@ struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
+    frame_pending: Rc<Cell<bool>>,
 }
 
 /// The image layout state between frames
@@ -288,6 +300,7 @@ impl Element for Img {
                     frame_index: 0,
                     last_frame_time: None,
                     started_loading: None,
+                    frame_pending: Rc::new(Cell::new(false)),
                 })
             });
 
@@ -301,13 +314,12 @@ impl Element for Img {
                 |mut style, window, cx| {
                     let mut replacement_id = None;
 
-                    match self.source.use_data(
-                        self.image_cache
-                            .clone()
-                            .or_else(|| window.image_cache_stack.last().cloned()),
-                        window,
-                        cx,
-                    ) {
+                    let cache = self.image_cache.clone().or_else(|| window.image_cache_stack.last().cloned());
+                    let data = match (&self.source, cache.as_ref()) {
+                        (ImageSource::Resource(resource), Some(cache)) if self.lazy => cache.peek(resource, cx),
+                        _ => self.source.use_data(cache, window, cx),
+                    };
+                    match data {
                         Some(Ok(data)) => {
                             let frame_count = data.frame_count();
                             let max_frame_index = frame_count.saturating_sub(1);
@@ -380,7 +392,25 @@ impl Element for Img {
                                 && window.is_window_active()
                                 && !cx.reduce_motion()
                             {
-                                window.request_animation_frame();
+                                if let Some(state) = state.as_ref() {
+                                    if !state.frame_pending.get() {
+                                        state.frame_pending.set(true);
+                                        let frame_pending = state.frame_pending.clone();
+                                        let view = window.current_view();
+                                        let elapsed = state.last_frame_time.map(|t| Instant::now() - t).unwrap_or_default();
+                                        let delay = Duration::from(data.delay(frame_index)).saturating_sub(elapsed);
+                                        let wait = delay.max(Duration::from_millis(16));
+                                        window
+                                            .spawn(cx, async move |cx| {
+                                                cx.background_executor().timer(wait).await;
+                                                frame_pending.set(false);
+                                                cx.update(move |_, cx| cx.notify(view)).ok();
+                                            })
+                                            .detach();
+                                    }
+                                } else {
+                                    window.request_animation_frame();
+                                }
                             }
                         }
                         Some(_err) => {
@@ -473,6 +503,9 @@ impl Element for Img {
             window,
             cx,
             |style, window, cx| {
+                if self.lazy && bounds.intersect(&window.content_mask().bounds).is_empty() {
+                    return;
+                }
                 if let Some(Ok(data)) = source.use_data(
                     self.image_cache
                         .clone()
@@ -736,7 +769,7 @@ impl From<image::ImageError> for ImageCacheError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ParentElement as _, TestAppContext, canvas, div, point, px, size};
+    use crate::{AppContext as _, ParentElement as _, TestAppContext, canvas, div, point, px, size};
     use image::{Frame, ImageBuffer, Rgba};
     use smallvec::SmallVec;
 
@@ -768,6 +801,38 @@ mod tests {
                 });
             },
         )
+    }
+
+    #[gpui::test]
+    fn lazy_image_only_loads_on_visible_paint(cx: &mut TestAppContext) {
+        struct Count(usize);
+        impl ImageCache for Count {
+            fn load(
+                &mut self,
+                _: &Resource,
+                _: &mut Window,
+                _: &mut App,
+            ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+                self.0 += 1;
+                None
+            }
+        }
+
+        let window = cx.add_empty_window();
+        let cache = window.update(|_, cx| cx.new(|_| Count(0)));
+        for (x, expected) in [(0., 1), (200., 1), (95., 2)] {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                div().size_full().overflow_hidden().child(
+                    img("https://example.org/test.png")
+                        .image_cache(&cache)
+                        .lazy()
+                        .absolute()
+                        .left(px(x))
+                        .size(px(20.)),
+                ).into_any_element()
+            });
+            assert_eq!(window.update(|_, cx| cache.read(cx).0), expected);
+        }
     }
 
     #[gpui::test]

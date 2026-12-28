@@ -1,7 +1,11 @@
 package com.streamtube.app
 
+import com.streamtube.app.data.innertube.Items
 import com.streamtube.app.data.innertube.J
+import com.streamtube.app.data.model.VideoItem
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -54,6 +58,13 @@ class LocaleParseTest {
         assertEquals(now - 2 * 3_600_000L, J.parseRelativeTime("2 часа назад", now))
         assertEquals(now - 3 * 30 * 86_400_000L, J.parseRelativeTime("3 месяца назад", now))
         assertEquals(now - 365 * 86_400_000L, J.parseRelativeTime("1 год назад", now))
+        assertEquals(now - 365 * 86_400_000L, J.parseRelativeTime("1 г. назад", now))
+        assertEquals(now - 5 * 365 * 86_400_000L, J.parseRelativeTime("5 л. назад", now))
+        assertEquals(now - 2 * 7 * 86_400_000L, J.parseRelativeTime("2 нед. назад", now))
+        assertEquals(now - 2 * 30 * 86_400_000L, J.parseRelativeTime("2 мес. назад", now))
+        assertEquals(now - 2 * 86_400_000L, J.parseRelativeTime("2 дн. назад", now))
+        assertEquals(now - 2 * 3_600_000L, J.parseRelativeTime("2 ч назад", now))
+        assertEquals(now - 57 * 60_000L, J.parseRelativeTime("57 мин. назад", now))
         assertEquals(now - 2 * 7 * 86_400_000L, J.parseRelativeTime("2 тижні тому", now))
         assertEquals(now - 3 * 86_400_000L, J.parseRelativeTime("il y a 3 jours", now))
         assertEquals(now - 3 * 86_400_000L, J.parseRelativeTime("vor 3 Tagen", now))
@@ -64,6 +75,18 @@ class LocaleParseTest {
         assertEquals(now - 2 * 7 * 86_400_000L, J.parseRelativeTime("Streamed 2 weeks ago", now))
         assertEquals(now - 5 * 60_000L, J.parseRelativeTime("5m", now))
         assertEquals(now - 17 * 365 * 86_400_000L, J.parseRelativeTime("17y ago", now))
+    }
+
+    @Test fun russianAbbreviatedLockupKeepsItsUploadDate() {
+        // The related/home "lockup" rows abbreviate "1 год назад" to "1 г. назад".
+        val lockup = Json.parseToJsonElement(
+            """{"lockupViewModel":{"contentId":"FrKGOAgN_qk","contentType":"LOCKUP_CONTENT_TYPE_VIDEO","metadata":{"lockupMetadataViewModel":{"title":{"content":"Руслан Усачев — как найти ПРИЗВАНИЕ, ДРУЗЕЙ и ЖЕНУ"},"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"Елизавета Гончарова"},"browseEndpoint":{"browseId":"UCaXa-peIAkdxTvWuQEU30Ug"}},{"text":{"content":"129 тыс. просмотров"}},{"text":{"content":"1 г. назад"}}]}]}}}}}}"""
+        )
+        val video = Items.collect(lockup).items.single() as VideoItem
+        assertEquals("Елизавета Гончарова", video.channelName)
+        assertEquals(129_000L, video.viewCount)
+        assertEquals("1 г. назад", video.uploadedText)
+        assertNotNull(video.uploadedAt)
     }
 
     @Test fun countsAreNotTimes() {

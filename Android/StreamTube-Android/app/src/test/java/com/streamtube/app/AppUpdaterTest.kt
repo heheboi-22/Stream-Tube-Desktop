@@ -15,6 +15,12 @@ class AppUpdaterTest {
     }
 
     @Test
+    fun releaseNotesReadAsPlainText() {
+        val notes = "## Stream Tube for Android 1.2.4\n\nDownload **StreamTube-Android-1.2.4.apk** below.\n\n### Fixed\n- **Captions** work (`vtt`, [#659](https://example.com)).\n"
+        assertEquals("Fixed\n• Captions work (vtt, #659).", AppUpdater.plainNotes(notes))
+    }
+
+    @Test
     fun comparesVersionsProperly() {
         assertTrue(AppUpdater.isNewer("1.0.1", "1.0.0"))
         assertTrue(AppUpdater.isNewer("v1.1.0", "1.0.0"))

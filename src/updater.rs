@@ -201,12 +201,16 @@ pub fn check_now(manual: bool, cx: &mut App) {
 /// downloaded installer if `delete_installer_after_update` is enabled.
 pub fn check_on_startup(cx: &mut App) {
     if store::settings_snapshot().delete_installer_after_update {
-        let dir = store::data_dir().join("update");
-        if dir.exists() {
-            std::thread::spawn(move || {
-                let _ = std::fs::remove_dir_all(&dir);
-            });
-        }
+        std::thread::spawn(|| {
+            // the installer that just opened this version may still be closing, and
+            // Windows doesn't delete a running program
+            for _ in 0..12 {
+                if delete_installers() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        });
     }
     if !store::settings_snapshot().check_updates {
         return;
@@ -216,6 +220,39 @@ pub fn check_on_startup(cx: &mut App) {
         let _ = cx.update(|cx| check_now(false, cx));
     })
     .detach();
+}
+
+/// Where updates keep the installers they download: the app's own folder, and the
+/// temp folder the first versions used.
+fn installer_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![store::data_dir().join("update")];
+    if cfg!(windows) {
+        dirs.push(std::env::temp_dir().join("streamtube-update"));
+    }
+    dirs
+}
+
+/// True from the start of a download until it fails: the installer is about to run.
+static INSTALLER_IN_USE: parking_lot::Mutex<bool> = parking_lot::Mutex::new(false);
+
+/// Bytes taken by installers left from earlier updates.
+pub fn installers_size() -> u64 {
+    if *INSTALLER_IN_USE.lock() { 0 } else { size_of_files(&installer_dirs()) }
+}
+
+/// Deletes them. False when some could not be deleted yet.
+pub fn delete_installers() -> bool {
+    let in_use = INSTALLER_IN_USE.lock();
+    *in_use || remove_dirs(&installer_dirs())
+}
+
+fn size_of_files(dirs: &[std::path::PathBuf]) -> u64 {
+    let files = dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten();
+    files.filter_map(|f| f.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+}
+
+fn remove_dirs(dirs: &[std::path::PathBuf]) -> bool {
+    dirs.iter().fold(true, |ok, d| (std::fs::remove_dir_all(d).is_ok() || !d.exists()) && ok)
 }
 
 fn show_dialog(cx: &mut App) {
@@ -247,6 +284,7 @@ pub fn install(cx: &mut App) {
     let p2 = progress.clone();
     let result: std::sync::Arc<parking_lot::Mutex<Option<Result<std::path::PathBuf>>>> = Default::default();
     let r2 = result.clone();
+    *INSTALLER_IN_USE.lock() = true;
     std::thread::spawn(move || {
         let res = (|| -> Result<std::path::PathBuf> {
             // the app's own folder, not a predictable path in a shared temp folder
@@ -291,6 +329,7 @@ pub fn install(cx: &mut App) {
         cx.update(|cx| match res {
             Ok(path) => run_installer(&path, rel, cx),
             Err(e) => {
+                *INSTALLER_IN_USE.lock() = false;
                 set_status(Status::Available(rel), cx);
                 toast(cx, tf!("Update failed: {0}", e));
             }
@@ -327,6 +366,7 @@ fn run_installer(path: &std::path::Path, rel: Release, cx: &mut App) {
             cx.quit();
         }
         Err(e) => {
+            *INSTALLER_IN_USE.lock() = false;
             set_status(Status::Available(rel), cx);
             toast(cx, tf!("Could not start the installer: {0}", e));
         }
@@ -335,7 +375,22 @@ fn run_installer(path: &std::path::Path, rel: Release, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{installer_command, is_newer, pick_asset};
+    use super::{installer_command, is_newer, pick_asset, remove_dirs, size_of_files};
+
+    #[test]
+    fn leftover_installers_are_counted_and_deleted() {
+        let base = crate::store::data_dir().join("leftover-installers");
+        let dirs = [base.join("update"), base.join("older"), base.join("missing")];
+        std::fs::create_dir_all(&dirs[0]).unwrap();
+        std::fs::create_dir_all(&dirs[1]).unwrap();
+        std::fs::write(dirs[0].join("StreamTube-1.0.0-setup.exe"), [0; 30]).unwrap();
+        std::fs::write(dirs[1].join("StreamTube-0.1.0-setup.exe"), [0; 12]).unwrap();
+        std::fs::write(base.join("keep.txt"), "x").unwrap();
+        assert_eq!(size_of_files(&dirs), 42);
+        assert!(remove_dirs(&dirs));
+        assert_eq!(size_of_files(&dirs), 0);
+        assert!(!dirs[0].exists() && !dirs[1].exists() && base.join("keep.txt").exists());
+    }
 
     #[test]
     fn portable_update_targets_the_running_copy() {

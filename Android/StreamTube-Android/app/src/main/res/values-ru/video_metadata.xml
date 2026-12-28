@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="meta_views_compact">%1$s просмотров</string>
+    <string name="meta_subscribers_compact">%1$s подписчиков</string>
+    <plurals name="meta_views">
+        <item quantity="one">%1$s просмотр</item>
+        <item quantity="few">%1$s просмотра</item>
+        <item quantity="many">%1$s просмотров</item>
+        <item quantity="other">%1$s просмотров</item>
+    </plurals>
+    <plurals name="meta_subscribers">
+        <item quantity="one">%1$s подписчик</item>
+        <item quantity="few">%1$s подписчика</item>
+        <item quantity="many">%1$s подписчиков</item>
+        <item quantity="other">%1$s подписчиков</item>
+    </plurals>
+    <plurals name="meta_videos">
+        <item quantity="one">%1$s видео</item>
+        <item quantity="few">%1$s видео</item>
+        <item quantity="many">%1$s видео</item>
+        <item quantity="other">%1$s видео</item>
+    </plurals>
+    <plurals name="meta_second">
+        <item quantity="one">%1$s секунду назад</item>
+        <item quantity="few">%1$s секунды назад</item>
+        <item quantity="many">%1$s секунд назад</item>
+        <item quantity="other">%1$s секунды назад</item>
+    </plurals>
+    <plurals name="meta_minute">
+        <item quantity="one">%1$s минуту назад</item>
+        <item quantity="few">%1$s минуты назад</item>
+        <item quantity="many">%1$s минут назад</item>
+        <item quantity="other">%1$s минут назад</item>
+    </plurals>
+    <plurals name="meta_hour">
+        <item quantity="one">%1$s час назад</item>
+        <item quantity="few">%1$s часа назад</item>
+        <item quantity="many">%1$s часов назад</item>
+        <item quantity="other">%1$s часов назад</item>
+    </plurals>
+    <plurals name="meta_day">
+        <item quantity="one">%1$s день назад</item>
+        <item quantity="few">%1$s дня назад</item>
+        <item quantity="many">%1$s дней назад</item>
+        <item quantity="other">%1$s дней назад</item>
+    </plurals>
+    <plurals name="meta_week">
+        <item quantity="one">%1$s неделю назад</item>
+        <item quantity="few">%1$s недели назад</item>
+        <item quantity="many">%1$s недель назад</item>
+        <item quantity="other">%1$s недель назад</item>
+    </plurals>
+    <plurals name="meta_month">
+        <item quantity="one">%1$s месяц назад</item>
+        <item quantity="few">%1$s месяца назад</item>
+        <item quantity="many">%1$s месяцев назад</item>
+        <item quantity="other">%1$s месяцев назад</item>
+    </plurals>
+    <plurals name="meta_year">
+        <item quantity="one">%1$s год назад</item>
+        <item quantity="few">%1$s года назад</item>
+        <item quantity="many">%1$s лет назад</item>
+        <item quantity="other">%1$s лет назад</item>
+    </plurals>
+    <string name="meta_watching">Смотрят: %1$s</string>
+    <string name="meta_now">Только что</string>
+    <string name="meta_upcoming">Скоро</string>
+    <string name="meta_live_badge">В ЭФИРЕ</string>
+    <string name="meta_upcoming_badge">СКОРО</string>
+    <string name="meta_views_label">Просмотры</string>
+    <string name="meta_watching_label">Смотрят</string>
+    <string name="meta_likes_label">Отметки «Нравится»</string>
+    <string name="meta_uploaded_label">Опубликовано</string>
+</resources>

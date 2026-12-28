@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="watch_more">…ещё</string>
+    <string name="watch_share">Поделиться</string>
+    <string name="watch_download">Скачать</string>
+    <string name="watch_save">Сохранить</string>
+    <string name="watch_saved">Сохранено</string>
+    <string name="watch_watch_later">Посмотреть позже</string>
+    <string name="watch_saved_to_watch_later">Добавлено в «Посмотреть позже»</string>
+    <string name="watch_removed_from_watch_later">Удалено из «Посмотреть позже»</string>
+    <string name="watch_audio_only">Только аудио</string>
+    <string name="watch_audio_only_on">Только аудио: вкл.</string>
+    <string name="watch_queue">Очередь %1$d/%2$d</string>
+    <string name="watch_chapters">Главы</string>
+    <string name="watch_view_all">Все</string>
+    <string name="watch_comments">Комментарии</string>
+    <string name="watch_comments_disabled">Комментарии отключены.</string>
+    <string name="watch_no_comments">Комментариев пока нет</string>
+    <string name="watch_like">Нравится</string>
+    <string name="watch_remove_like">Убрать «Нравится»</string>
+    <string name="watch_dislike">Не нравится</string>
+    <string name="watch_remove_dislike">Убрать «Не нравится»</string>
+    <string name="watch_description">Описание</string>
+    <string name="watch_queue_title">Очередь</string>
+    <string name="watch_category">Категория: %1$s</string>
+    <string name="watch_license">Лицензия: %1$s</string>
+    <string name="watch_close">Закрыть</string>
+    <string name="watch_live_chat">Чат трансляции</string>
+    <string name="watch_more_videos">Ещё видео</string>
+</resources>

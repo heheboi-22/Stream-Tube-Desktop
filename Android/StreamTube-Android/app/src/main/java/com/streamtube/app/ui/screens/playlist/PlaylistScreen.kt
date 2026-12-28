@@ -1,5 +1,6 @@
 package com.streamtube.app.ui.screens.playlist
 
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,7 +26,7 @@ import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import com.streamtube.app.ui.components.Spinner
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -156,7 +157,7 @@ fun PlaylistScreen(url: String) {
                         },
                     )
                 }
-                if (state.loadingMore) item { Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(28.dp)) } }
+                if (state.loadingMore) item { Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) { Spinner(Modifier.size(28.dp)) } }
                 if (state.moreError != null) item { ErrorState(state.moreError!!, onRetry = { vm.pager.retryMore() }) }
             }
         }
@@ -182,7 +183,7 @@ private fun PlaylistHeader(d: PlaylistDetails, items: List<VideoItem>, shuffling
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            Format.meta("Playlist", if (d.count >= 0) "${d.count} videos" else null),
+            Format.meta("Playlist", if (d.count >= 0) Format.videos(LocalResources.current, d.count.toLong()) else null),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (d.description.isNotBlank()) {
@@ -199,7 +200,7 @@ private fun PlaylistHeader(d: PlaylistDetails, items: List<VideoItem>, shuffling
                 Icon(Icons.Filled.PlayArrow, null, Modifier.size(20.dp)); Spacer(Modifier.width(6.dp)); Text("Play all")
             }
             FilledTonalButton(onClick = onShuffle, enabled = items.isNotEmpty() && !shuffling, modifier = Modifier.weight(1f), shape = RoundedCornerShape(20.dp)) {
-                if (shuffling) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                if (shuffling) Spinner(Modifier.size(18.dp), strokeWidth = 2.dp)
                 else Icon(Icons.Outlined.Shuffle, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(6.dp)); Text("Shuffle")
             }

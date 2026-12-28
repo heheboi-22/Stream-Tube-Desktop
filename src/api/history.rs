@@ -19,6 +19,8 @@ pub struct Entry {
     pub video: VideoItem,
     pub progress: Option<Position>,
     pub removal_token: Option<String>,
+    /// The day heading YouTube files it under ("Today", "Yesterday", …).
+    pub day: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -230,6 +232,18 @@ impl Account {
 }
 
 fn parse_page(response: &Value) -> Page {
+    // the web history is one section per day, headed "Today", "Yesterday", …
+    let mut days = std::collections::HashMap::new();
+    let mut sections = Vec::new();
+    super::json::find_all(response, "itemSectionRenderer", &mut sections);
+    for section in sections {
+        let day = super::json::opt_text(section.pointer("/header/itemSectionHeaderRenderer/title"));
+        if let Some(day) = day.filter(|day| !day.is_empty()) {
+            innertube::collect_items_with_video_nodes(section, |video, _| {
+                days.entry(video.id.clone()).or_insert_with(|| day.clone());
+            });
+        }
+    }
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut collect = |video: &VideoItem, node: &Value| {
@@ -238,6 +252,7 @@ fn parse_page(response: &Value) -> Page {
                 video: video.clone(),
                 progress: position(video, node),
                 removal_token: removal_token(node),
+                day: days.get(&video.id).cloned(),
             });
         }
     };
@@ -355,6 +370,30 @@ mod tests {
         let tv = page.entries[1].progress.unwrap();
         assert_eq!((tv.seconds, tv.precision), (180.0, 6.0));
         assert!(page.entries[2].progress.is_none());
+    }
+
+    #[test]
+    fn files_entries_under_their_day_and_keeps_shorts() {
+        let response = json!({"contents": [
+            {"itemSectionRenderer": {
+                "header": {"itemSectionHeaderRenderer": {"title": {"runs": [{"text": "Today"}]}}},
+                "contents": [
+                    {"reelShelfRenderer": {"items": [{"reelItemRenderer": {"videoId": "shortToday1"}}]}},
+                    {"videoRenderer": {"videoId": "videoToday1", "title": {"simpleText": "Video"}}}
+                ]
+            }},
+            {"itemSectionRenderer": {
+                "header": {"itemSectionHeaderRenderer": {"title": {"simpleText": "Yesterday"}}},
+                "contents": [{"videoRenderer": {"videoId": "videoYday01", "title": {"simpleText": "Old"}}}]
+            }}
+        ]});
+        let page = parse_page(&response);
+        let got: Vec<_> = page.entries.iter().map(|e| (e.video.id.as_str(), e.video.is_short, e.day.as_deref())).collect();
+        assert_eq!(got, [
+            ("shortToday1", true, Some("Today")),
+            ("videoToday1", false, Some("Today")),
+            ("videoYday01", false, Some("Yesterday")),
+        ]);
     }
 
     #[test]

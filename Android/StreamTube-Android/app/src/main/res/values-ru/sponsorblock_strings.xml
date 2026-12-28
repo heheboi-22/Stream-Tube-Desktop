@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sb_category_sponsor">Реклама</string>
+    <string name="sb_category_selfpromo">Бесплатная реклама / самореклама</string>
+    <string name="sb_category_interaction">Напоминание о взаимодействии</string>
+    <string name="sb_category_intro">Заставка / вступительная анимация</string>
+    <string name="sb_category_outro">Конечные заставки / титры</string>
+    <string name="sb_category_preview">Анонс / краткий пересказ</string>
+    <string name="sb_category_filler">Посторонние сцены / шутки</string>
+    <string name="sb_category_music_offtopic">Музыка: не музыкальная часть</string>
+    <string name="sb_category_highlight">Ключевой момент</string>
+    <string name="sb_category_sponsor_description">Платная реклама, платные рекомендации и прямая реклама</string>
+    <string name="sb_category_selfpromo_description">Товары, пожертвования или информация о партнёрах</string>
+    <string name="sb_category_interaction_description">Напоминания поставить лайк, подписаться или следить в середине видео</string>
+    <string name="sb_category_intro_description">Пауза без содержимого: статичный кадр или повторяющаяся анимация</string>
+    <string name="sb_category_outro_description">Титры или появление конечных заставок YouTube</string>
+    <string name="sb_category_preview_description">Краткий пересказ предыдущих серий или анонс следующего</string>
+    <string name="sb_category_filler_description">Посторонние сцены, добавленные только для заполнения или юмора</string>
+    <string name="sb_category_music_offtopic_description">Только для музыкальных видео: части, не попадающие под другую категорию</string>
+    <string name="sb_category_highlight_description">Момент, который ищут чаще всего</string>
+    <string name="sb_action_skip">Пропускать автоматически</string>
+    <string name="sb_action_ask">Показывать кнопку пропуска</string>
+    <string name="sb_action_show">Показывать на шкале</string>
+    <string name="sb_action_off">Отключить</string>
+</resources>

@@ -27,10 +27,55 @@ impl Global for PageClip {}
 
 /// Clears the recorded player slot bounds (call on navigation so the old page's
 /// slot size is never briefly drawn on the new page).
-pub fn clear_slot(cx: &App) {
+pub fn clear_slot(cx: &mut App) {
+    cx.set_global(ScrollMini::default());
     if let Some(s) = cx.try_global::<PlayerSlot>() {
         s.0.set(None);
     }
+}
+
+/// The mini player on the watch page, while the video is scrolled off screen.
+#[derive(Default, Clone, Copy)]
+struct ScrollMini {
+    away: bool,
+    /// closed with its X, until the video has been scrolled back into view
+    dismissed: bool,
+}
+
+impl Global for ScrollMini {}
+
+pub fn scroll_mini(cx: &App) -> bool {
+    cx.try_global::<ScrollMini>().is_some_and(|m| m.away && !m.dismissed)
+        && crate::store::settings_snapshot().scroll_mini_player
+        && !cx.global::<crate::ui::app::UiState>().fullscreen
+        && !crate::ui::music::on(cx)
+}
+
+/// Closes the scroll mini player; false when it isn't the one showing.
+pub fn dismiss_scroll_mini(cx: &mut App) -> bool {
+    if !scroll_mini(cx) {
+        return false;
+    }
+    cx.set_global(ScrollMini { away: true, dismissed: true });
+    cx.refresh_windows();
+    true
+}
+
+/// Fills the watch page's player box and notes whether it has left the scroll area.
+pub fn scroll_probe() -> impl IntoElement {
+    canvas(
+        |b, window, cx| {
+            let away = b.bottom() <= window.content_mask().bounds.top();
+            if cx.try_global::<ScrollMini>().is_some_and(|m| m.away) != away {
+                cx.set_global(ScrollMini { away, dismissed: false });
+                // `Shell` already drew this frame with the old value
+                window.refresh();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
 }
 
 /// Placeholder element that records where the player should be drawn.

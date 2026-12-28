@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_minimize">Свернуть</string>
+    <string name="player_autoplay">Автовоспроизведение</string>
+    <string name="player_autoplay_on">Автовоспроизведение включено</string>
+    <string name="player_autoplay_off">Автовоспроизведение выключено</string>
+    <string name="player_captions_unavailable">Субтитры к этому видео недоступны</string>
+    <string name="player_captions">Субтитры</string>
+    <string name="player_previous">Предыдущее</string>
+    <string name="player_next">Следующее</string>
+    <string name="player_pause">Пауза</string>
+    <string name="player_play">Воспроизвести</string>
+    <string name="player_fullscreen">Полный экран</string>
+    <string name="player_retry">Повторить</string>
+    <string name="player_up_next_in">Далее через %1$d</string>
+    <string name="player_cancel">Отмена</string>
+    <string name="player_pull_up">Потяните вверх для точной перемотки</string>
+    <string name="player_play_now">Смотреть сейчас</string>
+    <string name="player_skip_highlight">Перейти к ключевому моменту</string>
+    <string name="player_skip_segment">Пропустить %1$s</string>
+    <string name="player_seconds">%1$d сек.</string>
+</resources>

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_minimize">Minimize</string>
+    <string name="player_autoplay">Autoplay</string>
+    <string name="player_autoplay_on">Autoplay is on</string>
+    <string name="player_autoplay_off">Autoplay is off</string>
+    <string name="player_captions_unavailable">Captions aren\'t available for this video</string>
+    <string name="player_captions">Captions</string>
+    <string name="player_previous">Previous</string>
+    <string name="player_next">Next</string>
+    <string name="player_pause">Pause</string>
+    <string name="player_play">Play</string>
+    <string name="player_fullscreen">Fullscreen</string>
+    <string name="player_retry">Retry</string>
+    <string name="player_up_next_in">Up next in %1$d</string>
+    <string name="player_cancel">Cancel</string>
+    <string name="player_pull_up">Pull up for precise seeking</string>
+    <string name="player_play_now">Play now</string>
+    <string name="player_skip_highlight">Skip to highlight</string>
+    <string name="player_skip_segment">Skip %1$s</string>
+    <string name="player_seconds">%1$d seconds</string>
+</resources>

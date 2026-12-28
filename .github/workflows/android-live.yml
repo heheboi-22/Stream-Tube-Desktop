@@ -1,0 +1,42 @@
+name: Android live screens
+
+on:
+  schedule:
+    # Live YouTube screens are deliberately kept out of PR CI (#526), so run
+    # them once a day and keep the network-dependent coverage exercised.
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  screens:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools platforms;android-36 build-tools;36.0.0
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Run live YouTube screen tests
+        working-directory: Android/StreamTube-Android
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest --tests "com.streamtube.app.ScreensTest" --tests "com.streamtube.app.LightScreensTest" -PliveScreens=true -Proborazzi.test.record=true --no-daemon
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: android-live-screens
+          path: Android/StreamTube-Android/app/screenshots
+          if-no-files-found: ignore

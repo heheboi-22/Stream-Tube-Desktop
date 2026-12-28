@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="library_history">History</string>
+    <string name="library_view_all">View all</string>
+    <string name="library_history_empty">Videos you watch will show up here.</string>
+    <string name="library_history_paused">Watch history is paused.</string>
+    <string name="library_more_actions">More actions</string>
+    <string name="library_playlists">Playlists</string>
+    <string name="library_new">New</string>
+    <string name="library_downloads">Downloads</string>
+    <string name="library_subscriptions">Subscriptions</string>
+    <string name="library_new_playlist">New playlist</string>
+    <string name="library_create">Create</string>
+    <string name="library_playlist_created">Created \"%1$s\"</string>
+    <string name="library_open">Open</string>
+    <string name="library_not_signed_in">You\'re not signed in</string>
+    <string name="library_manage_account">Manage account</string>
+    <string name="library_sign_in_prompt">Sign in to like, subscribe and comment ›</string>
+    <string name="playlist_watch_later">Watch later</string>
+    <string name="playlist_liked_videos">Liked videos</string>
+    <string name="playlist_private">Private</string>
+    <string name="playlist_private_auto">Private • Auto</string>
+    <plurals name="library_files">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
+    <plurals name="library_channels">
+        <item quantity="one">%1$d channel</item>
+        <item quantity="other">%1$d channels</item>
+    </plurals>
+</resources>

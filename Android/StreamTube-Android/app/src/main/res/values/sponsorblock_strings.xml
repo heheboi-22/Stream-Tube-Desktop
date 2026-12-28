@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sb_category_sponsor">Sponsor</string>
+    <string name="sb_category_selfpromo">Unpaid / self promotion</string>
+    <string name="sb_category_interaction">Interaction reminder</string>
+    <string name="sb_category_intro">Intermission / intro animation</string>
+    <string name="sb_category_outro">Endcards / credits</string>
+    <string name="sb_category_preview">Preview / recap</string>
+    <string name="sb_category_filler">Filler tangent / jokes</string>
+    <string name="sb_category_music_offtopic">Music: non-music section</string>
+    <string name="sb_category_highlight">Highlight</string>
+    <string name="sb_category_sponsor_description">Paid promotion, paid referrals and direct advertisements</string>
+    <string name="sb_category_selfpromo_description">Merchandise, donations, or information about who they collaborated with</string>
+    <string name="sb_category_interaction_description">Reminders to like, subscribe or follow them in the middle of content</string>
+    <string name="sb_category_intro_description">An interval without actual content: a pause, a static frame, a repeating animation</string>
+    <string name="sb_category_outro_description">Credits or when the YouTube endcards appear</string>
+    <string name="sb_category_preview_description">A quick recap of previous episodes, or a preview of what is coming up</string>
+    <string name="sb_category_filler_description">Tangential scenes added only for filler or humor</string>
+    <string name="sb_category_music_offtopic_description">Only for use in music videos: parts not covered by another category</string>
+    <string name="sb_category_highlight_description">The part of the video most people are looking for</string>
+    <string name="sb_action_skip">Skip automatically</string>
+    <string name="sb_action_ask">Show a skip button</string>
+    <string name="sb_action_show">Show in seek bar</string>
+    <string name="sb_action_off">Disable</string>
+</resources>

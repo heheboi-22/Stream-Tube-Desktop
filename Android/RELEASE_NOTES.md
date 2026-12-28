@@ -1,19 +1,22 @@
-## Stream Tube for Android 1.2.3
+## Stream Tube for Android 1.2.4
 
-Download **StreamTube-Android-1.2.3.apk** below and open it to install (Android 8.0 or newer). If an earlier version is installed, the app offers this update itself.
+Download **StreamTube-Android-1.2.4.apk** below and open it to install (Android 8.0 or newer). If an earlier version is installed, the app offers this update itself.
 
 ### New
-- **Not interested** in every video's menu hides that video from your feeds, with Undo. Settings › Feed & content can bring the hidden videos back (#576, thanks @techandtoons for the request).
-- **Videos you watch reach your YouTube history** when you're signed in with the TV code (thanks @bastiman85 for #540).
-- **Channel emoji in live chat** are shown as pictures instead of `:shortcut:` text.
+- **Double-tap a Short to like it.** Buttons and cards respond to a press, and like counts roll to the new number.
+- **General settings are translated**, and view counts, dates and durations follow the app's language (thanks @Muryginds for #613).
+- **The progress line under the video can be turned off** in Settings. It now rests on the video's bottom edge and ignores touches while the controls are hidden (#672, thanks @trieutv5555 for the report).
 
 ### Better
-- **Fullscreen opens and closes smoothly.** The video no longer stretches over the upright screen before it turns, and swiping down in fullscreen moves the video with your finger and springs back if you let go early (#500, thanks @nsk-47 for the report).
-- **The floating mini player closes like YouTube's:** swipe it down off the screen, or fling it down. A short drag snaps it back.
+- **The mini player floats by default**, like YouTube's. Settings › Player has the classic bar if you prefer it.
+- **Shorts has a dark bottom bar in the light theme**, and the status bar icons stay readable over Shorts and the open player.
+- **The Shorts buttons sit closer together**, so they cover less of the video (#628, thanks @nsk-47 for the report and @Muryginds for #630).
+- **Shorts behave like the main player:** they stop when you leave the app, pause when headphones are unplugged, and stop other apps' sound while they play. The mini player steps aside while Shorts is open. A Short that fails is tried again, then offers "Tap to try again".
+- **Blocked channels and keywords** are left out of Shorts too.
 
 ### Fixed
-- **Live chat sending.** The app now fetches the stream's send token and channel when it needs them, and if YouTube only takes chat from a Google sign-in on a stream, it says so and offers a Sign in button instead of failing silently.
-- **Search keeps the query you submit or the suggestion you pick** instead of an edit that arrived as the keyboard closed (thanks @Muryginds for #558).
-- **The Updates section of Settings no longer jumps** while it checks for an update (#536, thanks @nsk-47 for the report and @Muryginds for #552).
-- **Downloads no longer stay at "Waiting to download…"**, and Save to Watch later and Remove from watch history from a video's menu now finish after the menu closes (#554, thanks @christubuntu for the report and @bastiman85 for #543).
-- **Debug builds don't offer updates** to the release version (thanks @bastiman85 for #544).
+- **The screen no longer turns off while a Short plays** (#694, thanks @CRaZyCOoKI8 for the report).
+- **Captions work again**, including automatic ones, and no longer touch the video's edge (#659 and #648, thanks @boyviptuthan123-prog and @BARROCOO for the reports).
+- **The queue, loop and sleep timer** keep their state when a video is retried or played offline.
+- **A download that was cut short is no longer marked as complete**, and videos with very long titles can be saved.
+- **Videos YouTube won't play** show YouTube's reason instead of a technical error.

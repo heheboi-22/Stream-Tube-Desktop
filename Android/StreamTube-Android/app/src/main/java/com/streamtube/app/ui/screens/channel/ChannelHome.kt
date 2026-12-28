@@ -1,5 +1,6 @@
 package com.streamtube.app.ui.screens.channel
 
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -57,6 +58,7 @@ import com.streamtube.app.ui.components.VideoCard
 import com.streamtube.app.ui.components.VideoCardSkeleton
 import com.streamtube.app.ui.components.VideoRow
 import com.streamtube.app.ui.components.VideoThumbnail
+import com.streamtube.app.ui.components.rememberBranding
 import com.streamtube.app.ui.components.shimmer
 import com.streamtube.app.util.Format
 
@@ -131,12 +133,13 @@ private fun ShelfListItem(item: com.streamtube.app.data.model.ContentItem, d: Ch
 private fun ShelfVideo(v: VideoItem, progress: Float) {
     val actions = LocalActions.current
     val settings = LocalSettings.current
+    val branding = rememberBranding(v)
     Column(Modifier.width(220.dp).clip(RoundedCornerShape(8.dp)).clickable { actions.playVideo(v) }) {
-        VideoThumbnail(v, Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp), progress = progress)
+        VideoThumbnail(v, Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp), thumbnailOverride = branding.thumbnail, progress = progress)
         Spacer(Modifier.height(6.dp))
-        Text(v.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        val views = if (settings.hideViewCounts) null else Format.views(v.viewCount).takeIf { v.viewCount >= 0 }
-        Text(Format.meta(views, v.uploadedText), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        Text(branding.title ?: v.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val views = if (settings.hideViewCounts) null else Format.views(LocalResources.current, v.viewCount).takeIf { v.viewCount >= 0 }
+        Text(Format.meta(views, Format.uploadTime(LocalResources.current, v.uploadedAt, v.uploadedText)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
     }
 }
 

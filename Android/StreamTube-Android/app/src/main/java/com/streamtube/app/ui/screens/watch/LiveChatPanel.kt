@@ -23,12 +23,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material3.CircularProgressIndicator
+import com.streamtube.app.ui.components.Spinner
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
@@ -55,6 +54,7 @@ import androidx.compose.ui.unit.em
 import androidx.compose.foundation.text.appendInlineContent
 import com.streamtube.app.data.innertube.ChatMessage
 import com.streamtube.app.data.innertube.ChatRole
+import com.streamtube.app.ui.FocusSurface
 import com.streamtube.app.ui.LocalActions
 import com.streamtube.app.ui.LocalContainer
 import com.streamtube.app.ui.components.Avatar
@@ -66,7 +66,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun LiveChatTeaser(ctrl: LiveChatController, onClick: () -> Unit) {
     val st by ctrl.state.collectAsState()
-    Surface(
+    FocusSurface(
         onClick = onClick, shape = RoundedCornerShape(12.dp), color = StreamTubeTheme.extra.chip,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
@@ -117,7 +117,7 @@ fun LiveChatContent(chat: LiveChatController, modifier: Modifier = Modifier) {
         ChipRow(listOf("Top chat", "Live chat"), if (st.top) 0 else 1, { chat.setTop(it == 0) }, Modifier.padding(vertical = 6.dp))
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
-                st.messages.isEmpty() && st.loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                st.messages.isEmpty() && st.loading -> Spinner(Modifier.align(Alignment.Center))
                 st.messages.isEmpty() -> Text(
                     when { st.unavailable -> "Chat is turned off for this stream."; st.error != null -> st.error!!; else -> "No messages yet" },
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -157,7 +157,7 @@ fun LiveChatContent(chat: LiveChatController, modifier: Modifier = Modifier) {
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(onClick = { send() }, enabled = draft.isNotBlank() && !st.sending) {
-                    if (st.sending) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    if (st.sending) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp)
                     else Icon(Icons.AutoMirrored.Filled.Send, "Send")
                 }
             }

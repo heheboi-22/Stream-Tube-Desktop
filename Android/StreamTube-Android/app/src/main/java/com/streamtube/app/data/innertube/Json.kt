@@ -194,17 +194,24 @@ internal object J {
 
     /** "3 days ago" / "5 дней назад" / "Streamed 2 weeks ago" -> an approximate epoch time in ms. */
     fun parseRelativeTime(s: String?, now: Long = System.currentTimeMillis()): Long? {
-        val secs = relativeSecs(s ?: return null) ?: return null
-        return now - secs * 1000
+        val age = relativeAge(s) ?: return null
+        return now - age.count * age.unit.millis
     }
+
+    enum class AgeUnit(val millis: Long) {
+        SECOND(1000L), MINUTE(60_000L), HOUR(3_600_000L), DAY(86_400_000L),
+        WEEK(7 * DAY.millis), MONTH(30 * DAY.millis), YEAR(365 * DAY.millis)
+    }
+
+    data class RelativeAge(val count: Long, val unit: AgeUnit)
 
     /**
      * A port of the desktop app's `relative_secs` (src/api/json.rs): the unit words
      * of the languages YouTube answers in, most specific first, so "minggu" is a
      * week and not minutes, and Ukrainian "годин" hours and not Russian "год" years.
      */
-    private fun relativeSecs(s: String): Long? {
-        val lower = arabicDigits(s.lowercase())
+    fun relativeAge(s: String?): RelativeAge? {
+        val lower = arabicDigits(s?.lowercase() ?: return null)
         // view and subscriber counts also start with a number ("3 M de vues")
         if (COUNT_HINTS.any { it in lower }) return null
         val start = lower.indexOfFirst { it in '0'..'9' }
@@ -214,7 +221,8 @@ internal object J {
         val n = digits.toLongOrNull() ?: return null
         val after = rest.substring(digits.length)
         // "1.2K" / "3,4 M" are counts, not times
-        if (after.startsWith('.') || after.startsWith(',')) return null
+        if (after.startsWith('.') || after.startsWith(',') || after.any { it in '0'..'9' }) return null
+        fun age(unit: AgeUnit) = RelativeAge(n, unit).takeIf { n <= Long.MAX_VALUE / unit.millis }
         // "5m" (English compact) touches the number; "21 M" on its own is a count
         val attached = after.isNotEmpty() && !after.first().isWhitespace()
         // Romanian puts "de" between the number and the unit ("acum 20 de ore")
@@ -223,17 +231,19 @@ internal object J {
         val unit = word.takeWhile { it.isLetter() }
         if (unit.isEmpty() || unit == "k") return null
         if (unit == "m") return when {
-            attached -> n * 60
-            "il y a" in lower -> n * 30 * 86400 // "il y a 1 m." is a month in French's short form
+            attached -> age(AgeUnit.MINUTE)
+            "il y a" in lower -> age(AgeUnit.MONTH) // "il y a 1 m." is a month in French's short form
             else -> null
         }
-        if (unit == "ay") return n * 30 * 86400 // Turkish month ("2 ay önce")
-        for ((prefixes, secs) in TIME_UNITS) {
-            // "s" and "a" only as the whole unit ("5s", "il y a 16 a")
-            if (prefixes.any { if (it == "s" || it == "a") unit == it else unit.startsWith(it) }) return n * secs
+        if (unit == "ay") return age(AgeUnit.MONTH) // Turkish month ("2 ay önce")
+        for ((prefixes, ageUnit) in TIME_UNITS) {
+            // Some compact abbreviations must stand alone: "j" is days, "juin" is not.
+            if (prefixes.any { if (it in EXACT_ABBREVIATIONS) unit == it else unit.startsWith(it) }) return age(ageUnit)
         }
         return null
     }
+
+    private val EXACT_ABBREVIATIONS = setOf("a", "s", "d", "j", "г", "д", "л", "ч")
 
     private val COUNT_HINTS = listOf(
         "view", "vue", "aufruf", "visualiz", "vista", "weergave", "watching", "spectat",
@@ -241,17 +251,17 @@ internal object J {
         "zhlédnutí", "zhliadnutí", "katselu", "megtekint", "wyświetl",
     )
 
-    private val TIME_UNITS: List<Pair<List<String>, Long>> = listOf(
-        listOf("minggu") to 7 * 86400L,
-        listOf("hari", "ngày", "gün", "päiv", "nap", "døgn", "zi", "ден", "дн", "dzie", "ημέρ", "يوم", "أيام", "दिन", "วัน", "日", "天", "일") to 86400L,
-        listOf("jam", "giờ", "saat", "tunt", "tim", "hod", "ór", "час", "годин", "ώρ", "ساع", "घंट", "ชั", "時間", "小时", "小時", "시간") to 3600L,
-        listOf("mo", "mois", "mes", "mês", "monat", "maand", "mies", "mån", "kuuk", "bulan", "tháng", "hónap", "lun", "měs", "месяц", "мес", "міс", "μήν", "شهر", "أشهر", "महीन", "माह", "เดือน", "か月", "ヶ月", "カ月", "个月", "個月", "개월") to 30 * 86400L,
-        listOf("min", "menit", "dak", "perc", "phút", "мин", "хвил", "λεπτ", "دق", "मिनट", "นาที", "分", "분") to 60L,
-        listOf("sem", "settiman", "woche", "week", "wk", "w", "tydz", "tyg", "veck", "uge", "uke", "viik", "hafta", "tuần", "hét", "týd", "săpt", "недел", "тиж", "εβδ", "أسبوع", "أسابيع", "सप्ताह", "हफ", "สัปดา", "週", "周", "주") to 7 * 86400L,
-        listOf("sec", "seg", "sek", "seconde", "secondo", "detik", "san", "giây", "másod", "сек", "δευτ", "ثان", "ثوان", "सेकंड", "วินาที", "秒", "초", "s") to 1L,
-        listOf("h", "heure", "stund", "ora", "ore", "uur", "godz") to 3600L,
-        // years before days: "jahren"/"jaar"/"jaren" would otherwise match "j"
-        listOf("y", "an", "añ", "jahr", "jaar", "jaren", "ann", "rok", "lat", "år", "vuo", "év", "yıl", "tahun", "năm", "let", "год", "лет", "рік", "рок", "έτ", "سن", "वर", "साल", "ปี", "年", "년", "a") to 365 * 86400L,
-        listOf("d", "jour", "j", "tag", "giorn", "dag", "dzie") to 86400L,
+    private val TIME_UNITS: List<Pair<List<String>, AgeUnit>> = listOf(
+        listOf("minggu") to AgeUnit.WEEK,
+        listOf("hari", "ngày", "gün", "päiv", "nap", "døgn", "zi", "ден", "дн", "д", "dzie", "ημέρ", "يوم", "أيام", "दिन", "วัน", "日", "天", "일") to AgeUnit.DAY,
+        listOf("jam", "giờ", "saat", "tunt", "tim", "hod", "ór", "час", "ч", "годин", "ώρ", "ساع", "घंट", "ชั", "時間", "小时", "小時", "시간") to AgeUnit.HOUR,
+        listOf("mo", "mois", "mes", "mês", "monat", "maand", "mies", "mån", "kuuk", "bulan", "tháng", "hónap", "lun", "měs", "месяц", "мес", "міс", "μήν", "شهر", "أشهر", "महीन", "माह", "เดือน", "か月", "ヶ月", "カ月", "个月", "個月", "개월") to AgeUnit.MONTH,
+        listOf("min", "menit", "dak", "perc", "phút", "мин", "хвил", "λεπτ", "دق", "मिनट", "นาที", "分", "분") to AgeUnit.MINUTE,
+        listOf("sem", "settiman", "woche", "week", "wk", "w", "tydz", "tyg", "veck", "uge", "uke", "viik", "hafta", "tuần", "hét", "týd", "săpt", "недел", "нед", "тиж", "εβδ", "أسبوع", "أسابيع", "सप्ताह", "हफ", "สัปดา", "週", "周", "주") to AgeUnit.WEEK,
+        listOf("sec", "seg", "sek", "seconde", "secondo", "detik", "san", "giây", "másod", "сек", "δευτ", "ثان", "ثوان", "सेकंड", "วินาที", "秒", "초", "s") to AgeUnit.SECOND,
+        listOf("hour", "hr", "h", "heure", "stund", "ora", "ore", "uur", "godz") to AgeUnit.HOUR,
+        // Year stems precede day stems.
+        listOf("year", "yr", "y", "an", "añ", "jahr", "jaar", "jaren", "ann", "rok", "lat", "år", "vuo", "év", "yıl", "tahun", "năm", "let", "год", "г", "лет", "л", "рік", "рок", "έτ", "سن", "वर", "साल", "ปี", "年", "년", "a") to AgeUnit.YEAR,
+        listOf("day", "día", "dia", "den", "dny", "dní", "dan", "d", "jour", "j", "tag", "giorn", "dag", "dzie") to AgeUnit.DAY,
     )
 }

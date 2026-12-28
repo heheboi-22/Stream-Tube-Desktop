@@ -7,6 +7,8 @@
     <string name="action_search">Search</string>
     <string name="action_settings">Settings</string>
     <string name="action_back">Back</string>
+    <string name="action_subscribe">Subscribe</string>
+    <string name="action_subscribed">Subscribed</string>
     <string name="home_all">All</string>
     <string name="home_recent">Recently uploaded</string>
     <string name="home_gaming">Gaming</string>

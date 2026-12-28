@@ -6,7 +6,7 @@ import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
-import com.streamtube.app.MainActivity
+import com.streamtube.app.StreamTubeActivity
 import com.streamtube.app.StreamTubeApp
 
 /**
@@ -22,7 +22,7 @@ class PlaybackService : MediaSessionService() {
         val forwarding = QueuePlayer(manager.player, manager)
         val open = PendingIntent.getActivity(
             this, 0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra(MainActivity.EXTRA_OPEN_PLAYER, true),
+            Intent(this, StreamTubeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra(StreamTubeActivity.EXTRA_OPEN_PLAYER, true),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         session = MediaSession.Builder(this, forwarding).setSessionActivity(open).build()

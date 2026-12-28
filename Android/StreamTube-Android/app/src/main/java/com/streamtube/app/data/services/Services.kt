@@ -121,34 +121,82 @@ class ReturnYouTubeDislike {
 
 // --------------------------------------------------------------------- DeArrow
 
-data class Branding(val title: String?, val thumbnail: String?)
+data class Branding(
+    val title: String?,
+    val thumbnail: String?,
+    val keepOriginalThumbnail: Boolean = false,
+)
 
 @Serializable private data class DaTitle(val title: String, val original: Boolean = false, val votes: Int = 0, val locked: Boolean = false)
 @Serializable private data class DaThumb(val timestamp: Double? = null, val original: Boolean = false, val votes: Int = 0, val locked: Boolean = false)
-@Serializable private data class DaBranding(val titles: List<DaTitle> = emptyList(), val thumbnails: List<DaThumb> = emptyList())
+@Serializable private data class DaBranding(
+    val titles: List<DaTitle> = emptyList(),
+    val thumbnails: List<DaThumb> = emptyList(),
+    val randomTime: Double? = null,
+    val videoDuration: Double? = null,
+)
 
 class DeArrow {
     private val cache = ConcurrentHashMap<String, Branding>()
 
-    fun cached(videoId: String): Branding? = cache[videoId]
+    private fun cacheKey(server: String, thumbServer: String, videoId: String): String =
+        "${server.trimEnd('/')}|${thumbServer.trimEnd('/')}|$videoId"
+
+    fun cached(videoId: String): Branding? = cache.entries.firstOrNull { it.key.endsWith("|$videoId") }?.value
+
+    fun cached(server: String, thumbServer: String, videoId: String): Branding? =
+        cache[cacheKey(server, thumbServer, videoId)]
 
     suspend fun branding(server: String, thumbServer: String, videoId: String): Branding {
-        cache[videoId]?.let { return it }
+        val key = cacheKey(server, thumbServer, videoId)
+        cache[key]?.let { return it }
         val prefix = sha256(videoId).take(4)
         val body = getText("${server.trimEnd('/')}/api/branding/$prefix")
-        val result = if (body == null) Branding(null, null) else {
-            val map = json.decodeFromString<Map<String, DaBranding>>(body)
-            val b = map[videoId]
-            val title = b?.titles?.firstOrNull { !it.original && (it.locked || it.votes >= 0) }?.title?.let(::cleanTitle)
-            val thumb = b?.thumbnails?.firstOrNull { !it.original && (it.locked || it.votes >= 0) && it.timestamp != null }?.let {
-                "${thumbServer.trimEnd('/')}/api/v1/getThumbnail?videoID=$videoId&time=${it.timestamp}"
-            }
-            Branding(title, thumb)
-        }
-        cache[videoId] = result
+        val result = parseBranding(body, videoId, thumbServer)
+        if (cache.size > 4000) cache.clear()
+        cache[key] = result
         return result
     }
 
-    /** DeArrow marks titles that must not be auto-formatted with a leading '>'. */
-    private fun cleanTitle(t: String) = t.removePrefix(">").trim()
+    companion object {
+        /** DeArrow thumbnail endpoint with no fixed timestamp: asks the server for a video frame. */
+        fun autoThumbnailUrl(thumbServer: String, videoId: String): String =
+            "${thumbServer.trimEnd('/')}/api/v1/getThumbnail?videoID=$videoId"
+
+        /** DeArrow marks words that must not be auto-formatted with '>'. */
+        fun cleanTitle(t: String): String = t.replace(">", "").trim()
+
+        internal fun parseBranding(body: String?, videoId: String, thumbServer: String): Branding {
+            val baseThumb = autoThumbnailUrl(thumbServer, videoId)
+            if (body == null) return Branding(title = null, thumbnail = baseThumb)
+            val map = json.decodeFromString<Map<String, DaBranding>>(body)
+            val b = map[videoId] ?: return Branding(title = null, thumbnail = baseThumb)
+
+            val rankedTitles = b.titles
+                .filter { it.locked || it.votes >= 0 }
+                .sortedWith(compareByDescending<DaTitle> { it.locked }.thenByDescending { it.votes })
+            val title = if (rankedTitles.firstOrNull()?.original == true) {
+                null
+            } else {
+                rankedTitles.firstOrNull { !it.original }?.title?.let(::cleanTitle)?.takeIf { it.isNotEmpty() }
+            }
+
+            val rankedThumbs = b.thumbnails
+                .filter { it.locked || it.votes >= 0 }
+                .sortedWith(compareByDescending<DaThumb> { it.locked }.thenByDescending { it.votes })
+            if (rankedThumbs.firstOrNull()?.original == true) {
+                return Branding(title = title, thumbnail = null, keepOriginalThumbnail = true)
+            }
+            val bestTs = rankedThumbs
+                .filter { !it.original }
+                .mapNotNull { it.timestamp }
+                .firstOrNull { it.isFinite() && it >= 1.0 }
+            val thumb = if (bestTs != null) {
+                "${thumbServer.trimEnd('/')}/api/v1/getThumbnail?videoID=$videoId&time=$bestTs"
+            } else {
+                baseThumb
+            }
+            return Branding(title = title, thumbnail = thumb, keepOriginalThumbnail = false)
+        }
+    }
 }

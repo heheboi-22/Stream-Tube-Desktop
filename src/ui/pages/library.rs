@@ -1,4 +1,5 @@
 use crate::api::history::{Account, Entry};
+use crate::api::types::VideoItem;
 use crate::i18n::{t as translate, tf};
 use crate::store;
 use crate::ui::app::{Route, confirm, navigate, prompt_text};
@@ -7,7 +8,8 @@ use crate::ui::history::{AccountHistory, Snapshot, refresh_current};
 use crate::ui::widgets::*;
 use crate::ui::*;
 use gpui_kit::component::input::{Input, InputState};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq)]
 enum HistTab {
@@ -29,6 +31,28 @@ pub struct HistoryPage {
     yt_loaded_more: bool,
     yt_head: HashSet<String>,
     yt_revision: u64,
+    /// local history read for this query, limit and history revision
+    device: Option<(String, usize, u64, Vec<store::HistoryEntry>)>,
+    /// what this device played lately, by history revision and minute
+    recent: Option<(u64, i64, Vec<store::HistoryEntry>)>,
+    /// the Shorts in the local history, by history revision
+    local_shorts: Option<(u64, HashSet<String>)>,
+    shelves: HashMap<String, Shelf>,
+}
+
+#[derive(Clone, Copy)]
+enum Remove {
+    Account,
+    Device,
+}
+
+/// One history entry as the page lists it.
+struct HistRow<'a> {
+    video: &'a VideoItem,
+    /// a Short to YouTube or to this device: YouTube lists a Short played here as a video
+    short: bool,
+    day: Option<String>,
+    remove: Option<Remove>,
 }
 
 impl HistoryPage {
@@ -50,6 +74,10 @@ impl HistoryPage {
             yt_loaded_more: false,
             yt_head: HashSet::new(),
             yt_revision: 0,
+            device: None,
+            recent: None,
+            local_shorts: None,
+            shelves: HashMap::new(),
         };
         if !crate::incognito::active() {
             refresh_current(cx, true);
@@ -142,48 +170,102 @@ impl HistoryPage {
         .detach();
     }
 
-    fn account_list(&mut self, q: &str, cx: &mut Context<Self>) -> Div {
-        let mut list = div().flex().flex_col().gap_4().flex_1().min_w_0();
+    fn account_list(&mut self, q: &str, view_w: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let list = div().flex().flex_col().gap_4().flex_1().min_w_0();
         let has_more = self.yt_cont.is_some();
-        let shown: Vec<&Entry> = match &self.yt {
+        let recent = self.recent_entries();
+        let revision = store::history_revision();
+        if !self.local_shorts.as_ref().is_some_and(|(rev, _)| *rev == revision) {
+            self.local_shorts = Some((revision, store::history_short_ids()));
+        }
+        let Self { yt, shelves, local_shorts, .. } = self;
+        let local_shorts = &local_shorts.as_ref().expect("just read").1;
+        let videos = match yt {
             None => return list.child(empty_state("history", "Sign in to see your YouTube watch history", "", cx)),
             Some(Load::Loading) => return list.child(loading_row(cx)),
             Some(Load::Error(e)) => {
                 let e = e.clone();
                 return list.child(empty_state("cloud-off", "Could not load your YouTube history", &e, cx));
             }
-            Some(Load::Ready(videos)) => {
-                let ql = q.to_lowercase();
-                videos.iter().filter(|entry| {
-                    let v = &entry.video;
-                    ql.is_empty() || v.title.to_lowercase().contains(&ql) || v.channel_name.to_lowercase().contains(&ql)
-                }).collect()
-            }
+            Some(Load::Ready(videos)) => videos,
         };
-        if shown.is_empty() {
-            list = list.child(empty_state("history", if q.is_empty() { "Your YouTube watch history is empty" } else { "No matches" }, "", cx));
+        let ql = q.to_lowercase();
+        let matches = |v: &VideoItem| ql.is_empty() || v.title.to_lowercase().contains(&ql) || v.channel_name.to_lowercase().contains(&ql);
+        // what was just played here goes on top while YouTube catches up, as
+        // YouTube's own entry when it has one
+        let today = chrono::Local::now().date_naive();
+        let listed: HashMap<&str, &Entry> = videos.iter().map(|entry| (entry.video.id.as_str(), entry)).collect();
+        let mut rows: Vec<HistRow> = recent
+            .iter()
+            .filter(|h| matches(&h.video))
+            .map(|h| {
+                let entry = listed.get(h.video.id.as_str());
+                HistRow {
+                    video: entry.map_or(&h.video, |entry| &entry.video),
+                    short: h.video.is_short || entry.is_some_and(|entry| entry.video.is_short),
+                    day: Some(day_label(h.watched_at, today)),
+                    remove: Some(if entry.is_some_and(|entry| entry.removal_token.is_some()) { Remove::Account } else { Remove::Device }),
+                }
+            })
+            .collect();
+        let top: HashSet<&str> = rows.iter().map(|row| row.video.id.as_str()).collect();
+        rows.extend(videos.iter().filter(|entry| matches(&entry.video) && !top.contains(entry.video.id.as_str())).map(|entry| HistRow {
+            video: &entry.video,
+            short: entry.video.is_short || local_shorts.contains(&entry.video.id),
+            day: entry.day.clone(),
+            remove: entry.removal_token.is_some().then_some(Remove::Account),
+        }));
+        if rows.is_empty() {
+            return list.child(empty_state("history", if q.is_empty() { "Your YouTube watch history is empty" } else { "No matches" }, "", cx));
         }
-        for entry in shown {
-            let v = &entry.video;
-            let id = v.id.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(video_row(v, px(246.), cx)))
-                    .when(entry.removal_token.is_some(), |d| {
-                        d.child(icon_button(SharedString::from(format!("yhx-{}", v.id)), "x", cx).on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.remove_account_entry(id.clone(), cx);
-                        })))
-                    }),
-            );
+        let list = list.child(day_list("a", rows, shelves, view_w, window, cx));
+        if has_more { list.child(loading_row(cx)) } else { list }
+    }
+
+    fn device_list(&mut self, q: &str, view_w: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let list = div().flex().flex_col().gap_4().flex_1().min_w_0();
+        let revision = store::history_revision();
+        if !self.device.as_ref().is_some_and(|(cq, limit, rev, _)| cq == q && *limit == self.limit && *rev == revision) {
+            self.device = Some((q.to_string(), self.limit, revision, store::history_list(q, self.limit)));
         }
-        if has_more {
-            list = list.child(loading_row(cx));
+        let Self { device, shelves, .. } = self;
+        let entries = &device.as_ref().expect("just read").3;
+        if entries.is_empty() {
+            return list.child(empty_state("history", if q.is_empty() { "Your watch history is empty" } else { "No matches" }, "", cx));
         }
-        list
+        let today = chrono::Local::now().date_naive();
+        let rows = entries
+            .iter()
+            .map(|h| HistRow { video: &h.video, short: h.video.is_short, day: Some(day_label(h.watched_at, today)), remove: Some(Remove::Device) })
+            .collect();
+        list.child(day_list("d", rows, shelves, view_w, window, cx))
+    }
+
+    /// Videos this device played in the last few minutes: YouTube can take that
+    /// long to list a new watch, and a sync in between must not drop it.
+    fn recent_entries(&mut self) -> Vec<store::HistoryEntry> {
+        let now = crate::api::json::now();
+        let (revision, minute) = (store::history_revision(), now / 60);
+        if !self.recent.as_ref().is_some_and(|(rev, at, _)| *rev == revision && *at == minute) {
+            self.recent = Some((revision, minute, played_since(store::history_list("", 50), now - RECENT_SECS)));
+        }
+        self.recent.as_ref().map(|(_, _, recent)| recent.clone()).unwrap_or_default()
+    }
+
+    fn remove(&mut self, kind: Remove, id: String, cx: &mut Context<Self>) {
+        match kind {
+            Remove::Account => self.remove_account_entry(id, cx),
+            Remove::Device => {
+                store::history_remove(&id);
+                cx.default_global::<Watched>().0.remove(&id);
+                crate::ui::app::refresh_all_pages(cx);
+            }
+        }
+    }
+
+    fn page_shelf(&mut self, key: &str, right: bool, view_w: f32, count: usize, cx: &mut Context<Self>) {
+        self.shelves.entry(key.to_string()).or_default().page(right, view_w, count);
+        cx.notify();
     }
 
     /// Removes an entry in the same account that supplied its feedback token.
@@ -305,39 +387,13 @@ impl Render for HistoryPage {
                 cx.notify();
             })));
         }
-        let entries = if self.tab == HistTab::Device { store::history_list(&q, self.limit) } else { Vec::new() };
-        let mut list = div().flex().flex_col().gap_4().flex_1().min_w_0();
-        let mut cur_day = String::new();
-        for h in &entries {
-            let day = chrono::DateTime::from_timestamp(h.watched_at, 0)
-                .map(|d| d.with_timezone(&chrono::Local).format("%A, %B %-d, %Y").to_string())
-                .unwrap_or_default();
-            if day != cur_day {
-                list = list.child(div().pt_4().text_lg().font_weight(FontWeight::BOLD).text_color(p.text).child(day.clone()));
-                cur_day = day;
-            }
-            let id = h.video.id.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(video_row(&h.video, px(246.), cx)))
-                    .child(icon_button(SharedString::from(format!("hx-{}", h.video.id)), "x", cx).on_click(cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        store::history_remove(&id);
-                        cx.default_global::<Watched>().0.remove(&id);
-                        crate::ui::app::refresh_all_pages(cx);
-                    }))),
-            );
-        }
-        if self.tab == HistTab::Account {
-            list = self.account_list(&q, cx);
-        } else if self.tab == HistTab::Searches {
-            list = self.search_list(&q, cx);
-        } else if entries.is_empty() {
-            list = list.child(empty_state("history", if q.is_empty() { "Your watch history is empty" } else { "No matches" }, "", cx));
-        }
+        // the list column: the page less the side column and the gap
+        let view_w: f32 = (width - px(352.)).into();
+        let list = match self.tab {
+            HistTab::Account => self.account_list(&q, view_w, window, cx),
+            HistTab::Device => self.device_list(&q, view_w, window, cx),
+            HistTab::Searches => self.search_list(&q, cx),
+        };
         let side = div()
             .flex()
             .flex_col()
@@ -381,6 +437,250 @@ impl Render for HistoryPage {
         )
         .into_any_element()
     }
+}
+
+const SHORT_W: f32 = 200.;
+const SHORT_GAP: f32 = 16.;
+const SHORT_STRIDE: f32 = SHORT_W + SHORT_GAP;
+const GLIDE_SECS: f32 = 0.3;
+
+/// Where a Shorts shelf is scrolled to, and the glide to a new page.
+#[derive(Default)]
+struct Shelf {
+    shown: f32,
+    from: f32,
+    to: f32,
+    started: Option<Instant>,
+    /// touchpad scrolling not yet turned into a page
+    wheel: f32,
+}
+
+impl Shelf {
+    /// Moves the shown position along the glide; true while it is still moving.
+    fn tick(&mut self, max: f32) -> bool {
+        if let Some(started) = self.started {
+            let t = started.elapsed().as_secs_f32() / GLIDE_SECS;
+            if t < 1.0 {
+                self.shown = self.from + (self.to - self.from) * (1.0 - (1.0 - t).powi(3));
+                return true;
+            }
+            self.started = None;
+        }
+        // a narrower window can leave it past the end
+        self.to = self.to.clamp(0., max);
+        self.shown = self.to;
+        false
+    }
+
+    fn page(&mut self, right: bool, view_w: f32, count: usize) {
+        let to = shelf_target(self.to, view_w, shelf_max(count, view_w), right);
+        if (to - self.to).abs() > 0.5 {
+            self.from = self.shown;
+            self.to = to;
+            self.started = Some(Instant::now());
+        }
+    }
+}
+
+fn shelf_max(count: usize, view_w: f32) -> f32 {
+    (count as f32 * SHORT_STRIDE - SHORT_GAP - view_w).max(0.)
+}
+
+/// One page of whole cards on from `at`, like youtube.com's arrows: with three
+/// cards and a bit of a fourth in view, the next three start at the left edge.
+fn shelf_target(at: f32, view_w: f32, max: f32, right: bool) -> f32 {
+    let per_page = ((view_w + SHORT_GAP) / SHORT_STRIDE).floor().max(1.);
+    let card = at / SHORT_STRIDE;
+    let first = if right { (card + 0.01).floor() + per_page } else { ((card - 0.01).ceil() - per_page).max(0.) };
+    (first * SHORT_STRIDE).min(max)
+}
+
+/// "Today", "Yesterday", the weekday within a week, then the date, like youtube.com.
+fn day_label(watched_at: i64, today: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    let Some(day) = chrono::DateTime::from_timestamp(watched_at, 0).map(|d| d.with_timezone(&chrono::Local).date_naive()) else {
+        return String::new();
+    };
+    match (today - day).num_days() {
+        0 => translate("Today").to_string(),
+        1 => translate("Yesterday").to_string(),
+        2..=6 => day.format("%A").to_string(),
+        _ if day.year() == today.year() => day.format("%b %-d").to_string(),
+        _ => day.format("%b %-d, %Y").to_string(),
+    }
+}
+
+/// How long something played here stays on top of the YouTube history.
+const RECENT_SECS: i64 = 15 * 60;
+
+/// The entries of a newest-first history played after `since`.
+fn played_since(history: Vec<store::HistoryEntry>, since: i64) -> Vec<store::HistoryEntry> {
+    history.into_iter().take_while(|h| h.watched_at > since).collect()
+}
+
+/// A history entry as a Shorts card: YouTube may list it as a video, and a Short
+/// saved with its 4:3 or 16:9 video thumbnail (one played from the Shorts feed)
+/// blurs when cut to the tall card, so it gets its vertical Shorts frame. No
+/// length, so it shows the SHORTS badge like the rest.
+fn as_short(v: &VideoItem) -> VideoItem {
+    let landscape = v.thumbnail.starts_with("https://i.ytimg.com/vi/") && !v.thumbnail.contains("/oar");
+    VideoItem {
+        thumbnail: if landscape { format!("https://i.ytimg.com/vi/{}/oar2.jpg", v.id) } else { v.thumbnail.clone() },
+        is_short: true,
+        duration_text: None,
+        ..v.clone()
+    }
+}
+
+struct DayGroup {
+    day: String,
+    shorts: Vec<usize>,
+    videos: Vec<usize>,
+}
+
+/// Rows in order, by day; a row without a day stays with the one before it.
+fn group_by_day<'a>(rows: impl IntoIterator<Item = (Option<&'a str>, bool)>) -> Vec<DayGroup> {
+    let mut groups: Vec<DayGroup> = Vec::new();
+    for (index, (day, short)) in rows.into_iter().enumerate() {
+        let same = match (day, groups.last()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(day), Some(group)) => group.day == day,
+        };
+        if !same {
+            groups.push(DayGroup { day: day.unwrap_or_default().to_string(), shorts: Vec::new(), videos: Vec::new() });
+        }
+        let group = groups.last_mut().expect("pushed above");
+        if short { group.shorts.push(index) } else { group.videos.push(index) }
+    }
+    groups
+}
+
+/// History by day: each day's Shorts on a shelf above its videos.
+fn day_list(prefix: &str, rows: Vec<HistRow>, shelves: &mut HashMap<String, Shelf>, view_w: f32, window: &mut Window, cx: &mut Context<HistoryPage>) -> Div {
+    let p = pal(cx);
+    let mut list = div().flex().flex_col().gap_4();
+    for group in group_by_day(rows.iter().map(|row| (row.day.as_deref(), row.short))) {
+        if !group.day.is_empty() {
+            list = list.child(div().pt_4().text_lg().font_weight(FontWeight::BOLD).text_color(p.text).child(group.day.clone()));
+        }
+        if !group.shorts.is_empty() {
+            let key = format!("{prefix}{}", group.day);
+            let shelf = shelves.entry(key.clone()).or_default();
+            let shorts = group.shorts.iter().map(|&i| &rows[i]).collect();
+            list = list.child(shorts_shelf(key, shorts, shelf, view_w, window, cx).when(!group.videos.is_empty(), |d| d.pb_4().border_b_1().border_color(p.border)));
+        }
+        for &i in &group.videos {
+            let row = &rows[i];
+            let id = row.video.id.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(video_row(row.video, px(246.), cx)))
+                    .when_some(row.remove, |d, kind| {
+                        d.child(icon_button(SharedString::from(format!("{prefix}x-{id}")), "x", cx).on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.remove(kind, id.clone(), cx);
+                        })))
+                    }),
+            );
+        }
+    }
+    list
+}
+
+/// A day's Shorts in a row; the arrows and the mouse wheel move it a page of
+/// whole cards at a time.
+fn shorts_shelf(key: String, rows: Vec<&HistRow>, shelf: &mut Shelf, view_w: f32, window: &mut Window, cx: &mut Context<HistoryPage>) -> Div {
+    let p = pal(cx);
+    let count = rows.len();
+    let max = shelf_max(count, view_w);
+    if shelf.tick(max) {
+        window.request_animation_frame();
+    }
+    let x = shelf.shown;
+    // only cards in or next to the view are drawn, so the rest aren't decoded
+    let (lo, hi) = (x.min(shelf.to) - SHORT_STRIDE, x.max(shelf.to) + view_w + SHORT_STRIDE);
+    let page = cx.entity().downgrade();
+    let cards: Vec<AnyElement> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let at = i as f32 * SHORT_STRIDE;
+            let slot = div().flex_none().w(px(SHORT_W));
+            if at + SHORT_W < lo || at > hi {
+                return slot.into_any_element();
+            }
+            let extra: Vec<crate::ui::app::MenuItem> = row.remove.map(|kind| {
+                let (page, id) = (page.clone(), row.video.id.clone());
+                crate::ui::app::MenuItem::new("trash-2", translate("Remove from watch history"), move |_, cx| {
+                    let _ = page.update(cx, |this, cx| this.remove(kind, id.clone(), cx));
+                })
+            }).into_iter().collect();
+            slot.child(shorts_card_with(&as_short(row.video), px(SHORT_W), extra, cx)).into_any_element()
+        })
+        .collect();
+    let arrow = |right: bool| {
+        let key = key.clone();
+        let fade = p.bg.opacity(0.);
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(72.))
+            .flex()
+            .items_center()
+            .block_mouse_except_scroll()
+            .when(!right, |d| d.left_0().justify_start())
+            .when(right, |d| d.right_0().justify_end())
+            // a soft fade behind the arrow, without a solid band over the card under it
+            .when(!right, |d| d.bg(linear_gradient(90., linear_color_stop(p.bg, 0.), linear_color_stop(fade, 1.))))
+            .when(right, |d| d.bg(linear_gradient(90., linear_color_stop(fade, 0.), linear_color_stop(p.bg, 1.))))
+            .child(
+                icon_button(SharedString::from(format!("{key}-{}", if right { "next" } else { "prev" })), if right { "chevron-right" } else { "chevron-left" }, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.page_shelf(&key, right, view_w, count, cx))),
+            )
+    };
+    let wheel_key = key.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().flex().items_center().gap_2().child(icon("zap").text_color(p.accent)).child(section_title(translate("Shorts"), cx)))
+        .child(
+            div()
+                .id(SharedString::from(format!("{key}-shelf")))
+                .relative()
+                .w_full()
+                .overflow_hidden()
+                // the wheel pages the shelf like the arrows, and never the page under it
+                .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
+                    cx.stop_propagation();
+                    let d = ev.delta.pixel_delta(window.line_height());
+                    let mut amount: f32 = (if d.x.abs() > d.y.abs() { d.x } else { d.y }).into();
+                    let shelf = this.shelves.entry(wheel_key.clone()).or_default();
+                    if ev.delta.precise() {
+                        // a touchpad swipe is many small steps: one page per swipe
+                        if shelf.started.is_some() {
+                            shelf.wheel = 0.;
+                            return;
+                        }
+                        shelf.wheel += amount;
+                        if shelf.wheel.abs() < 40. {
+                            return;
+                        }
+                        amount = std::mem::take(&mut shelf.wheel);
+                    }
+                    if amount != 0. {
+                        this.page_shelf(&wheel_key, amount < 0., view_w, count, cx);
+                    }
+                }))
+                .child(div().relative().left(px(-x)).flex().gap(px(SHORT_GAP)).children(cards))
+                .when(x > 0.5, |d| d.child(arrow(false)))
+                .when(x < max - 0.5, |d| d.child(arrow(true))),
+        )
 }
 
 pub struct LibraryPage {
@@ -519,5 +819,65 @@ impl Render for LibraryPage {
                 }),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SHORT_STRIDE, day_label, group_by_day, played_since, shelf_max, shelf_target, as_short, translate};
+    use crate::{api::types::VideoItem, store::HistoryEntry};
+
+    #[test]
+    fn shorts_show_as_shorts_with_their_vertical_thumbnail() {
+        // as YouTube lists a Short played here: a video with a length
+        let video = |thumbnail: &str| VideoItem { id: "abc".into(), thumbnail: thumbnail.into(), duration_text: Some("1:14".into()), ..Default::default() };
+        let card = as_short(&video("https://i.ytimg.com/vi/abc/hqdefault.jpg"));
+        assert_eq!((card.thumbnail.as_str(), card.is_short, card.duration_text), ("https://i.ytimg.com/vi/abc/oar2.jpg", true, None));
+        assert_eq!(as_short(&video("https://i.ytimg.com/vi/abc/oar2.jpg")).thumbnail, "https://i.ytimg.com/vi/abc/oar2.jpg");
+        assert_eq!(as_short(&video("https://example.com/x.jpg")).thumbnail, "https://example.com/x.jpg");
+    }
+
+    #[test]
+    fn keeps_local_watches_youtube_does_not_list_yet_on_top() {
+        let entry = |id: &str, watched_at| HistoryEntry { video: VideoItem { id: id.into(), ..Default::default() }, watched_at, progress: 0., duration: 0. };
+        let local = || vec![entry("short", 30), entry("video", 20), entry("youtube-first", 10), entry("older", 5)];
+        let ids = |list: Vec<HistoryEntry>| list.into_iter().map(|h| h.video.id).collect::<Vec<_>>();
+        assert_eq!(ids(played_since(local(), 10)), ["short", "video"]);
+        assert_eq!(ids(played_since(local(), 0)).len(), 4);
+        assert!(played_since(local(), 30).is_empty());
+    }
+
+    #[test]
+    fn shelf_arrows_move_a_page_of_whole_cards() {
+        // three cards and part of a fourth in view
+        let view = 3. * SHORT_STRIDE + 100.;
+        let max = shelf_max(10, view);
+        assert_eq!(shelf_target(0., view, max, true), 3. * SHORT_STRIDE);
+        assert_eq!(shelf_target(3. * SHORT_STRIDE, view, max, true), 6. * SHORT_STRIDE);
+        // the last page ends at the last card
+        assert_eq!(shelf_target(6. * SHORT_STRIDE, view, max, true), max);
+        assert_eq!(shelf_target(max, view, max, false), 4. * SHORT_STRIDE);
+        assert_eq!(shelf_target(SHORT_STRIDE, view, max, false), 0.);
+        // a shelf that fits doesn't move
+        assert_eq!(shelf_target(0., view, shelf_max(3, view), true), 0.);
+    }
+
+    #[test]
+    fn groups_rows_by_day_with_shorts_apart() {
+        let groups = group_by_day([(Some("Today"), true), (Some("Today"), false), (None, true), (Some("Yesterday"), false)]);
+        let got: Vec<_> = groups.iter().map(|g| (g.day.as_str(), g.shorts.clone(), g.videos.clone())).collect();
+        assert_eq!(got, [("Today", vec![0, 2], vec![1]), ("Yesterday", vec![], vec![3])]);
+    }
+
+    #[test]
+    fn labels_days_like_youtube() {
+        use chrono::TimeZone;
+        let at = |y, m, d| chrono::Local.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap().timestamp();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        assert_eq!(day_label(at(2026, 12, 18), today), translate("Today"));
+        assert_eq!(day_label(at(2026, 12, 17), today), translate("Yesterday"));
+        assert_eq!(day_label(at(2026, 12, 14), today), "Monday");
+        assert_eq!(day_label(at(2026, 3, 2), today), "Mar 2");
+        assert_eq!(day_label(at(2025, 3, 2), today), "Mar 2, 2025");
     }
 }

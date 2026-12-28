@@ -75,6 +75,12 @@ pub(crate) fn hide(window: &Window) -> bool {
     if QUITTING.replace(false) || !crate::store::settings_snapshot().minimize_to_tray {
         return false;
     }
+    hide_now(window)
+}
+
+/// Hides the window to the tray whatever the "Minimize to tray" setting says
+/// (used when Windows starts the app at sign-in).
+pub(crate) fn hide_now(window: &Window) -> bool {
     let Some(window) = hwnd(window) else { return false };
     if HIDDEN.get() == Some(window) {
         return true;

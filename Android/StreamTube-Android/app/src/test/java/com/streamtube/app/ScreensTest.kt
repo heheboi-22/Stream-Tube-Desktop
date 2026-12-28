@@ -3,34 +3,75 @@ package com.streamtube.app
 import androidx.compose.ui.test.hasClickAction
 import android.net.Uri
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.ComposeTimeoutException
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.SemanticsNodeInteractionsProvider
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.printToString
+import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
+import com.github.takahirom.roborazzi.RoborazziOptions
+import com.github.takahirom.roborazzi.RoborazziTaskType
 import com.github.takahirom.roborazzi.captureRoboImage
 import coil3.request.allowHardware
 import coil3.request.crossfade
 import com.streamtube.app.data.db.AppDatabase
 import com.streamtube.app.data.db.DownloadEntity
+import com.streamtube.app.data.innertube.SearchFilters
+import com.streamtube.app.data.model.ChannelItem
 import com.streamtube.app.data.model.VideoItem
 import com.streamtube.app.data.prefs.K
 import com.streamtube.app.ui.ActivityHooks
@@ -39,6 +80,10 @@ import com.streamtube.app.ui.LocalActions
 import com.streamtube.app.ui.LocalContainer
 import com.streamtube.app.ui.LocalSettings
 import com.streamtube.app.ui.StreamTubeRoot
+import com.streamtube.app.ui.components.Chip
+import com.streamtube.app.ui.components.MainTopBar
+import com.streamtube.app.ui.components.VideoCard
+import com.streamtube.app.ui.rememberFocusRingIndication
 import com.streamtube.app.ui.screens.channel.ChannelScreen
 import com.streamtube.app.ui.screens.downloads.DownloadsScreen
 import com.streamtube.app.ui.screens.library.ChannelsScreen
@@ -46,6 +91,8 @@ import com.streamtube.app.ui.screens.library.HistoryScreen
 import com.streamtube.app.ui.screens.library.LibraryScreen
 import com.streamtube.app.ui.screens.library.LocalPlaylistScreen
 import com.streamtube.app.ui.screens.playlist.PlaylistScreen
+import com.streamtube.app.ui.screens.search.FiltersSheet
+import com.streamtube.app.ui.screens.search.SearchResultGrid
 import com.streamtube.app.ui.screens.search.SearchScreen
 import com.streamtube.app.data.update.UpdateState
 import com.streamtube.app.ui.screens.settings.UpdateStatusRow
@@ -80,8 +127,21 @@ internal fun warmUpNativeGraphics() {
     )
 }
 
+/**
+ * Screens that wait for YouTube content need the live service and a reliable network, so PR CI
+ * skips them. Run the whole Android test task with `-PliveScreens=true` (or dispatch the Android
+ * workflow with "live screens" enabled) to exercise them.
+ */
+internal fun assumeLiveScreens() {
+    org.junit.Assume.assumeTrue(
+        "Live YouTube screens are disabled; run with -PliveScreens=true",
+        System.getProperty("streamtube.liveScreens") == "true",
+    )
+}
+
 private const val PHONE_DARK = "w411dp-h891dp-normal-long-notround-port-night-420dpi-keyshidden-nonav"
 private const val PHONE_LIGHT = "w411dp-h891dp-normal-long-notround-port-notnight-420dpi-keyshidden-nonav"
+private const val TV_LIGHT = "w1280dp-h720dp-normal-long-notround-land-notnight-420dpi-keyshidden-nonav"
 
 /**
  * Renders real screens with Robolectric's native graphics and saves screenshots to
@@ -158,11 +218,18 @@ class ScreensTest {
     }
 
     /** Waits for live content, polling the semantics tree. */
-    private fun waitFor(timeoutMs: Long = 90_000, what: SemanticsNodeInteractionsProvider.() -> Boolean) {
-        compose.waitUntil(timeoutMs) {
-            // Coroutines on the main dispatcher run when the paused main looper is idled.
-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            runCatching { compose.what() }.getOrDefault(false)
+    private fun waitFor(timeoutMs: Long = 90_000, waitingFor: String, what: SemanticsNodeInteractionsProvider.() -> Boolean) {
+        try {
+            compose.waitUntil(timeoutMs) {
+                // Coroutines on the main dispatcher run when the paused main looper is idled.
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                runCatching { compose.what() }.getOrDefault(false)
+            }
+        } catch (timeout: ComposeTimeoutException) {
+            // A live test failure is otherwise just a timeout: show what was on screen instead.
+            val screen = runCatching { compose.onRoot().printToString(maxDepth = 20) }
+                .getOrElse { "Could not read the semantics tree: $it" }
+            throw AssertionError("Timed out after $timeoutMs ms waiting for $waitingFor. Screen:\n${screen.take(6000)}", timeout)
         }
     }
 
@@ -217,6 +284,116 @@ class ScreensTest {
         compose.onAllNodes(hasContentDescription("Subscriptions")).onFirst().assertExists()
     }
 
+    @Test
+    fun topBarConsumesTouchesOverTheFeed() {
+        var feedClicks = 0
+        host {
+            Box(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().clickable { feedClicks++ })
+                MainTopBar()
+            }
+        }
+        compose.onNodeWithText("Stream Tube").performTouchInput { click() }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(0, feedClicks)
+        compose.onNodeWithContentDescription("Search").performClick()
+        org.junit.Assert.assertEquals("search:null", opened.last())
+        // a finger rarely stays still during a tap
+        val before = opened.size
+        compose.onNodeWithContentDescription("Search").performTouchInput {
+            down(center)
+            moveBy(androidx.compose.ui.geometry.Offset(3f, 2f))
+            moveBy(androidx.compose.ui.geometry.Offset(2f, 1f))
+            up()
+        }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(before + 1, opened.size)
+    }
+
+    @Test
+    fun onlyAPullFromTheTopRefreshes() {
+        var refreshes = 0
+        val list = androidx.compose.foundation.lazy.LazyListState(firstVisibleItemIndex = 3)
+        host {
+            com.streamtube.app.ui.components.RefreshBox(false, { refreshes++ }, 0.dp, Modifier.fillMaxSize().testTag("feed")) {
+                androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize(), list) {
+                    items(30) { Box(Modifier.fillMaxWidth().height(100.dp)) }
+                }
+            }
+        }
+        fun pull() {
+            compose.onNodeWithTag("feed").performTouchInput {
+                down(androidx.compose.ui.geometry.Offset(centerX, height * 0.05f))
+                repeat(20) { moveBy(androidx.compose.ui.geometry.Offset(0f, height * 0.045f)) }
+                up()
+            }
+            compose.waitForIdle()
+        }
+        pull()
+        org.junit.Assert.assertEquals(0, list.firstVisibleItemIndex)
+        org.junit.Assert.assertEquals(0, list.firstVisibleItemScrollOffset)
+        org.junit.Assert.assertEquals(0, refreshes)
+        pull()
+        org.junit.Assert.assertEquals(1, refreshes)
+    }
+
+    @Test
+    fun panelsKeepTouchesFromThePageUnderThem() {
+        var played = 0
+        host {
+            Box(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().clickable { played++ })
+                com.streamtube.app.ui.screens.watch.PanelScaffold("Comments", onClose = {}) { Box(Modifier.fillMaxSize().testTag("empty")) }
+            }
+        }
+        compose.onNodeWithTag("empty").performTouchInput { click(bottomCenter - androidx.compose.ui.geometry.Offset(0f, 5f)) }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(0, played)
+    }
+
+    @Test
+    fun pullingUpFromTheSeekbarStartsPreciseSeeking() {
+        var scrub: Long? = null
+        var sought = -1L
+        var pulled = 0
+        var moved = 0f
+        host {
+            var at by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Long?>(null) }
+            Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                com.streamtube.app.ui.screens.watch.Seekbar(
+                    0, 0, 100_000, emptyList(), emptyList(), showThumb = true, scrubMs = at,
+                    onScrub = { at = it; scrub = it }, onSeek = { sought = it },
+                    onPullUp = { pulled++ }, onFineDrag = { moved += it }, modifier = Modifier.testTag("bar"),
+                )
+            }
+        }
+        val bar = compose.onNodeWithTag("bar")
+        fun o(x: Float, y: Float) = androidx.compose.ui.geometry.Offset(x, y)
+        bar.performTouchInput { down(o(width * 0.2f, centerY)); moveTo(o(width * 0.4f, centerY)); moveTo(o(width * 0.5f, centerY)); up() }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(50_000.0, sought.toDouble(), 500.0)
+        org.junit.Assert.assertEquals(null, scrub)
+
+        sought = -1
+        bar.performTouchInput {
+            down(o(width * 0.2f, centerY)); moveTo(o(width * 0.5f, centerY))
+            moveTo(o(width * 0.5f, centerY - 60.dp.toPx())); moveTo(o(width * 0.5f + 30f, centerY - 60.dp.toPx())); up()
+        }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(1, pulled)
+        org.junit.Assert.assertEquals(30f, moved, 0.5f)
+        org.junit.Assert.assertEquals(-1L, sought)
+        org.junit.Assert.assertEquals(50_000.0, scrub!!.toDouble(), 500.0)
+    }
+
+    @Test
+    fun shortsRemembersThePageItWasOn() {
+        val list = (0 until 10).map { VideoItem("short$it", "Short $it", durationSec = 30) }
+        val vm = com.streamtube.app.ui.screens.shorts.ShortsViewModel(c, com.streamtube.app.ui.ShortsSession(list, 1))
+        vm.extendFrom(4)
+        org.junit.Assert.assertEquals(4, vm.page)
+    }
+
     @Test fun settingsPages() {
         host { SettingsScreen(null) }
         shot("settings_root")
@@ -224,10 +401,105 @@ class ScreensTest {
         shot("settings_search")
     }
 
+    @Test
+    @Config(qualifiers = "ru-rRU-w411dp-h891dp-port")
+    fun generalThemePickerStoresTheStableValueInRussian() {
+        runBlocking { c.settings.set(K.theme, "system") }
+        host { SettingsScreen("general") }
+        compose.onNode(hasText("Оформление")).assertExists()
+        compose.onNode(hasText("Как в системе")).assertExists()
+        compose.onNode(hasText("Тема")).performClick()
+        compose.onNode(hasText("Тёмная") and hasClickAction()).performClick()
+        waitFor(10_000, "the theme setting") { c.settings.settings.value.theme == "dark" }
+    }
+
+    @Test
+    @Config(qualifiers = "ru-rRU-w411dp-h891dp-port")
+    fun settingsSearchMatchesTranslatedGroupAndColumnOption() {
+        host { SettingsScreen(null) }
+        compose.onNode(hasSetTextAction()).performTextInput("компоновка 3 столбца")
+        compose.onNode(hasText("Общие")).assertExists()
+        compose.onNode(hasText("Количество столбцов")).performClick()
+        compose.onNode(hasText("1 столбец") and hasClickAction()).assertExists()
+        compose.onNode(hasText("3 столбца") and hasClickAction()).performClick()
+        waitFor(10_000, "the grid columns setting") { c.settings.settings.value.gridColumns == 3 }
+    }
+
     @Test fun settingsSponsorBlock() { host { SettingsScreen("sponsorblock") }; settle(3000); shot("settings_sponsorblock") }
     @Test fun settingsPlayer() { host { SettingsScreen("player") }; shot("settings_player") }
+    /** Exactly one launcher icon at a time, and it opens the app. */
+    @Test fun launcherIconFollowsTheAccent() {
+        val app = compose.activity.applicationContext
+        val launcher = android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_LAUNCHER).setPackage(app.packageName)
+        fun shown() = app.packageManager.queryIntentActivities(launcher, 0).map { it.activityInfo.name.substringAfterLast('.') }.filter { it == "MainActivity" || it.startsWith("Icon") }
+        org.junit.Assert.assertEquals(listOf("MainActivity"), shown())
+        com.streamtube.app.AppIcon.applyLauncher(app, 0xFF3EA6FF)
+        org.junit.Assert.assertEquals(listOf("IconBlue"), shown())
+        com.streamtube.app.AppIcon.applyLauncher(app, 0xFFFF0033)
+        org.junit.Assert.assertEquals(listOf("IconRed"), shown())
+        com.streamtube.app.AppIcon.applyLauncher(app, 0xFFF0307E)
+        org.junit.Assert.assertEquals(listOf("MainActivity"), shown())
+    }
+
     @Test fun settingsGeneral() { host { SettingsScreen("general") }; shot("settings_general") }
     @Test fun settingsBackup() { host { SettingsScreen("backup") }; shot("settings_backup") }
+
+    @Test
+    fun settingsHidesExtraPlayerButtons() {
+        host { SettingsScreen(null) }
+        compose.onNode(hasSetTextAction()).performTextInput("Hide extra player buttons")
+        compose.onAllNodes(hasText("Hide extra player buttons") and hasClickAction()).onLast().performClick()
+        waitFor(10_000, "the hide player actions setting") { c.settings.settings.value.hidePlayerActions }
+        runBlocking { c.settings.set(K.hidePlayerActions, false) }
+        waitFor(10_000, "the setting reset") { !c.settings.settings.value.hidePlayerActions }
+    }
+
+    @Test
+    fun extraPlayerButtonsAreHiddenWhenSettingIsOn() {
+        runBlocking { c.settings.set(K.hidePlayerActions, true) }
+        waitFor(10_000, "the hide player actions setting") { c.settings.settings.value.hidePlayerActions }
+        host {
+            com.streamtube.app.ui.screens.watch.FullscreenActions(
+                com.streamtube.app.ui.screens.watch.WatchViewModel(c), c.player.state.value, {}, {},
+            )
+        }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(0, compose.onAllNodes(hasText("Like")).fetchSemanticsNodes().size)
+        org.junit.Assert.assertEquals(0, compose.onAllNodes(hasText("Dislike")).fetchSemanticsNodes().size)
+        runBlocking { c.settings.set(K.hidePlayerActions, false) }
+    }
+
+    @Test
+    fun settingsControlsTimeoutShowsTwoSeconds() {
+        host { SettingsScreen(null) }
+        compose.onNode(hasSetTextAction()).performTextInput("Hide controls after")
+        compose.onAllNodes(hasText("Hide controls after") and hasClickAction()).onLast().performClick()
+        settle(600)
+        compose.onNode(hasText("2 seconds") and hasClickAction()).performClick()
+        waitFor(10_000, "the controls timeout setting") { c.settings.settings.value.controlsTimeoutSec == 2 }
+        compose.onNode(hasText("2 seconds")).assertExists()
+    }
+
+    @Test
+    fun settingsDoubleTapSeekShowsFiveSeconds() {
+        host { SettingsScreen(null) }
+        compose.onNode(hasSetTextAction()).performTextInput("Double-tap to seek")
+        compose.onAllNodes(hasText("Double-tap to seek") and hasClickAction()).onLast().performClick()
+        settle(600)
+        compose.onNode(hasText("5 seconds") and hasClickAction()).performClick()
+        waitFor(10_000, "the double-tap seek setting") { c.settings.settings.value.doubleTapSeekSec == 5 }
+        compose.onNode(hasText("5 seconds")).assertExists()
+    }
+
+    fun settingsCaptionAlignmentCanBeChanged() {
+        host { SettingsScreen("captions") }
+        compose.onNode(hasText("Caption alignment")).performClick()
+        settle(600)
+        compose.onNode(hasText("Left") and hasClickAction()).performClick()
+        waitFor(10_000, "the caption alignment setting") { c.settings.settings.value.captionAlign == "left" }
+        runBlocking { c.settings.set(K.captionAlign, "center") }
+        waitFor(10_000, "the setting reset") { c.settings.settings.value.captionAlign == "center" }
+    }
 
     @Test fun settingsChoiceDialog() {
         host { SettingsScreen("player") }
@@ -254,6 +526,29 @@ class ScreensTest {
         host { LibraryScreen() }
         settle()
         shot("library")
+    }
+
+    @Test
+    @Config(qualifiers = "ru-rRU-w411dp-h891dp-port")
+    fun libraryRussian() {
+        seedLibrary()
+        host { LibraryScreen() }
+        settle(1000)
+        compose.onAllNodes(hasText("История")).onFirst().assertExists()
+        compose.onNodeWithText("Плейлисты").assertExists()
+        compose.onAllNodes(hasText("Посмотреть позже")).onFirst().assertExists()
+        compose.onAllNodes(hasText("Понравившиеся видео")).onFirst().assertExists()
+        compose.onNodeWithText("Вы не вошли в аккаунт").assertExists()
+    }
+
+    @Test
+    @Config(qualifiers = "ru-rRU-w411dp-h891dp-port")
+    fun localPlaylistRussian() {
+        seedLibrary()
+        host { LocalPlaylistScreen(AppDatabase.WATCH_LATER) }
+        settle(1000)
+        compose.onAllNodes(hasText("Посмотреть позже")).onFirst().assertExists()
+        compose.onAllNodes(hasText("Приватный", substring = true)).onFirst().assertExists()
     }
 
     @Test fun history() {
@@ -309,22 +604,25 @@ class ScreensTest {
     }
 
     @Test fun searchLive() {
+        assumeLiveScreens()
         host { SearchScreen("lofi hip hop") }
-        waitFor { exists(" views") || exists("subscribers") }
+        waitFor(waitingFor = "search results") { exists(" views") || exists("subscribers") }
         settle(6000)
         shot("search_results")
     }
 
     @Test fun channelLive() {
+        assumeLiveScreens()
         host { ChannelScreen("https://www.youtube.com/channel/UCBJycsmduvYEL83R_U4JriQ", "Marques Brownlee") }
-        waitFor { exists("sections") }
+        waitFor(waitingFor = "channel sections") { exists("sections") }
         settle(6000)
         shot("channel")
     }
 
     @Test fun playlistLive() {
+        assumeLiveScreens()
         host { PlaylistScreen("https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI") }
-        waitFor { exists("Play all") }
+        waitFor(waitingFor = "the playlist") { exists("Play all") }
         settle(6000)
         shot("playlist")
     }
@@ -339,66 +637,268 @@ class ScreensTest {
 
     /** The TV sign-in asks Google for a real code (nothing is approved, so nothing is stored). */
     @Test fun accountCodeLive() {
+        assumeLiveScreens()
         host { com.streamtube.app.ui.screens.account.AccountScreen(onWebSignIn = {}) }
         compose.onNode(hasText("Sign in with a code")).performClick()
-        waitFor(60_000) { exists("youtube.com/activate") && exists("Waiting for you to approve") }
+        waitFor(60_000, "the YouTube sign-in code") { exists("youtube.com/activate") && exists("Waiting for you to approve") }
         settle(1000)
         shot("account_code")
         assert(c.account.tv.value == null)
     }
 
     @Test fun commentsLive() {
+        assumeLiveScreens()
         val ctrl = com.streamtube.app.ui.screens.comments.CommentsController(kotlinx.coroutines.MainScope(), c, "dQw4w9WgXcQ")
         host {
             com.streamtube.app.ui.screens.comments.CommentsSection(
                 ctrl, onLink = {}, progress = kotlinx.coroutines.flow.MutableStateFlow(com.streamtube.app.player.Progress(positionMs = 120_000)), onSeek = {},
             )
         }
-        waitFor { ctrl.state.value.items.isNotEmpty() }
+        waitFor(waitingFor = "comments") { ctrl.state.value.items.isNotEmpty() }
         settle(4000)
         shot("comments_top")
         assert(exists("Sign in to add a comment"))
         compose.onNode(hasText("Newest")).performClick()
-        waitFor { ctrl.state.value.sort == com.streamtube.app.ui.screens.comments.CommentSort.Newest && ctrl.state.value.items.isNotEmpty() && !ctrl.state.value.loading }
+        waitFor(waitingFor = "comments sorted by newest") { ctrl.state.value.sort == com.streamtube.app.ui.screens.comments.CommentSort.Newest && ctrl.state.value.items.isNotEmpty() && !ctrl.state.value.loading }
         settle(3000)
         shot("comments_newest")
         compose.onNode(hasText("Timed")).performClick()
-        waitFor { !ctrl.state.value.timedLoading }
+        waitFor(waitingFor = "timed comments") { !ctrl.state.value.timedLoading }
         settle(2000)
         shot("comments_timed")
         val firstReplies = ctrl.state.value.items.firstOrNull { it.repliesToken != null }
         if (firstReplies != null) {
             ctrl.loadReplies(firstReplies)
-            waitFor { ctrl.replies.value[firstReplies.id]?.items?.isNotEmpty() == true }
+            waitFor(waitingFor = "comment replies") { ctrl.replies.value[firstReplies.id]?.items?.isNotEmpty() == true }
         }
     }
 
+    /** The sheet itself needs no network: applying it must return the selected filters. */
     @Test fun searchFiltersSheet() {
-        host { SearchScreen("lofi hip hop") }
-        waitFor { exists(" views") }
-        compose.onNode(hasContentDescription("Search filters")).performClick()
+        var applied: SearchFilters? = null
+        host { FiltersSheet(SearchFilters(), onDismiss = {}) { applied = it } }
         settle(1000)
-        shot("search_filters")
         compose.onNode(hasText("This week")).performClick()
+        shot("search_filters")
         compose.onNode(hasText("Apply")).performClick()
-        waitFor { exists(" views") && !exists("This week") }
-        settle(4000)
-        shot("search_filtered")
+        compose.waitUntil(5_000) { applied != null }
+        assert(applied?.date == 3) { "Applying the sheet should request This week, got $applied" }
+    }
+
+    @Test
+    @Config(qualifiers = "ru-rRU-w411dp-h891dp-port")
+    fun feedCardFormatsEnglishMetadataInRussian() {
+        val video = VideoItem("fixture", "Original title", thumbnail = "", viewCount = 22, uploadedText = "5 days ago")
+        host { com.streamtube.app.ui.components.VideoCard(video) }
+        compose.onNode(hasText("Original title")).assertExists()
+        compose.onNode(hasText("22 просмотра • 5 дней назад")).assertExists()
     }
 
     @Test fun shortsLive() {
+        assumeLiveScreens()
         host { com.streamtube.app.ui.screens.shorts.ShortsScreen(session = null) }
-        waitFor(90_000) { exists("Comments") || exists("Couldn't") }
+        waitFor(90_000, "a Short") { exists("Comments") || exists("Couldn't") }
         settle(5000)
         shot("shorts")
         assert(!exists("Couldn't")) { "Shorts failed to load" }
         assert(!exists("Something went wrong")) { "A Short failed to open" }
     }
 
+    /** Clickables only take focus for keyboards and remotes, never for a finger on the screen. */
+    private val remoteInput = object : InputModeManager {
+        override val inputMode = InputMode.Keyboard
+        override fun requestInputMode(inputMode: InputMode) = true
+    }
+
+    /**
+     * The box in which the focus ring's accent colour is drawn around a node, or null when nothing
+     * draws a ring there. Only the surroundings of the node are searched, so an accent elsewhere on
+     * the screen doesn't count.
+     */
+    @OptIn(ExperimentalRoborazziApi::class)
+    private fun ringBounds(node: SemanticsNodeInteraction, accent: Color): Rect? {
+        val bounds = node.fetchSemanticsNode().boundsInRoot
+        val margin = (24.dp.value * compose.density.density).toInt()
+        val file = java.io.File.createTempFile("focus-ring", ".png").apply { deleteOnExit() }
+        compose.onRoot().captureRoboImage(file, RoborazziOptions(taskType = RoborazziTaskType.Record))
+        val image = android.graphics.BitmapFactory.decodeFile(file.absolutePath) ?: return null
+        val pixels = IntArray(image.width * image.height)
+        image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
+        val accentRgb = accent.toArgb() and 0xFFFFFF
+        var left = image.width
+        var top = image.height
+        var right = -1
+        var bottom = -1
+        val x0 = (bounds.left - margin).toInt().coerceAtLeast(0)
+        val x1 = (bounds.right + margin).toInt().coerceAtMost(image.width)
+        val y0 = (bounds.top - margin).toInt().coerceAtLeast(0)
+        val y1 = (bounds.bottom + margin).toInt().coerceAtMost(image.height)
+        for (y in y0 until y1) {
+            for (x in x0 until x1) {
+                if ((pixels[y * image.width + x] and 0xFFFFFF) == accentRgb) {
+                    left = minOf(left, x)
+                    top = minOf(top, y)
+                    right = maxOf(right, x)
+                    bottom = maxOf(bottom, y)
+                }
+            }
+        }
+        return if (right < 0) null else Rect(left.toFloat(), top.toFloat(), right + 1f, bottom + 1f)
+    }
+
+    /** D-pad focus must be obvious from a couch, including on the light theme (#547). */
+    @Test
+    @Config(qualifiers = TV_LIGHT)
+    fun tvFocusRing() {
+        var accent = Color.Unspecified
+        val video = VideoItem("focus000001", "Focus ring on the living room TV", channelName = "Stream Tube", channelAvatar = "", thumbnail = "")
+        host {
+            accent = MaterialTheme.colorScheme.primary
+            CompositionLocalProvider(LocalInputModeManager provides remoteInput) {
+                Column(Modifier.fillMaxSize().padding(24.dp)) {
+                    Chip("Chip", false) {}
+                    Spacer(Modifier.height(40.dp))
+                    VideoCard(video, Modifier.width(300.dp).testTag("tv-focus-card"))
+                }
+            }
+        }
+        val density = compose.density.density
+        val card = compose.onNodeWithTag("tv-focus-card")
+        card.requestFocus()
+        settle(600)
+        shot("tv_focus_ring_card")
+        val cardRing = ringBounds(card, accent) ?: throw AssertionError("A focused card draws no focus ring")
+        val cardBounds = card.fetchSemanticsNode().boundsInRoot
+        assert(kotlin.math.abs(cardRing.width - cardBounds.width) < 2f * density && kotlin.math.abs(cardRing.height - cardBounds.height) < 2f * density) {
+            "The focus ring does not surround the card: $cardRing vs $cardBounds"
+        }
+
+        val chip = compose.onNodeWithText("Chip")
+        chip.requestFocus()
+        settle(600)
+        shot("tv_focus_ring_chip")
+        val chipRing = ringBounds(chip, accent) ?: throw AssertionError("A focused chip draws no focus ring")
+        val chipBounds = chip.fetchSemanticsNode().boundsInRoot
+        // Material reserves a 48dp touch target around the small chip; the ring follows the chip itself.
+        assert(chipBounds.height < 46f * density) { "The chip fills its touch target, so this check can't tell the two apart" }
+        assert(kotlin.math.abs(chipRing.height - chipBounds.height) < 2f * density && kotlin.math.abs(chipRing.width - chipBounds.width) < 2f * density) {
+            "The focus ring follows the touch target around the chip instead of the chip: $chipRing vs $chipBounds"
+        }
+    }
+
+    /** The ring must come back after the indication is recreated while a result is focused (#547). */
+    @Test
+    @Config(qualifiers = TV_LIGHT)
+    fun tvFocusRingAfterIndicationRecreated() {
+        var accent = Color.Unspecified
+        var alternative by mutableStateOf(false)
+        host {
+            accent = MaterialTheme.colorScheme.primary
+            CompositionLocalProvider(
+                LocalInputModeManager provides remoteInput,
+                LocalIndication provides if (alternative) rememberFocusRingIndication(CircleShape) else rememberFocusRingIndication(),
+            ) {
+                Column(Modifier.fillMaxSize().padding(24.dp)) {
+                    Text("First target", Modifier.testTag("ring-first").clickable {})
+                    Spacer(Modifier.height(40.dp))
+                    Text("Second target", Modifier.testTag("ring-second").clickable {})
+                }
+            }
+        }
+        val first = compose.onNodeWithTag("ring-first")
+        val second = compose.onNodeWithTag("ring-second")
+        first.requestFocus()
+        settle(600)
+        assert(ringBounds(first, accent) != null) { "The focused control draws no focus ring" }
+
+        // A new indication node has no focus history. The Unfocus it did not see when the focus
+        // left must not swallow the next Focus, or the ring stays invisible on the way back.
+        alternative = true
+        compose.waitForIdle()
+        second.requestFocus()
+        settle(300)
+        first.requestFocus()
+        settle(600)
+        assert(ringBounds(first, accent) != null) { "The focus ring did not come back after the indication was recreated" }
+    }
+
+    /** The remote reaches the result grid from the top of the search screen and opens a result (#547). */
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    @Config(qualifiers = TV_LIGHT)
+    fun tvDpadMovesThroughResults() {
+        val videos = (1..6).map {
+            VideoItem("grid00000$it", "Grid video $it", channelName = "Channel $it", channelAvatar = "", thumbnail = "")
+        }
+        host {
+            CompositionLocalProvider(LocalInputModeManager provides remoteInput) {
+                Column(Modifier.fillMaxSize()) {
+                    // The submitted search screen: the field is not focused, as after an IME search.
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = {}) { Text("Back") }
+                        BasicTextField(value = "", onValueChange = {}, singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                    Row {
+                        Chip("All", true) {}
+                        Spacer(Modifier.width(12.dp))
+                        Chip("Videos", false) {}
+                    }
+                    SearchResultGrid(videos, emptyMap(), modifier = Modifier.weight(1f))
+                }
+            }
+        }
+        settle(500)
+
+        // No forced focus: the first Down lands on the top bar, the next one on the filters, the
+        // third one on the first result, the way a remote user walks into the grid.
+        compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
+        compose.onNodeWithText("Back").assertIsFocused()
+        compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
+        compose.onNodeWithText("All").assertIsFocused()
+        compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
+        compose.onNodeWithText("Grid video 1").assertIsFocused()
+
+        compose.onNodeWithText("Grid video 1").performKeyInput { pressKey(Key.DirectionRight) }
+        compose.onNodeWithText("Grid video 2").assertIsFocused()
+
+        compose.onNodeWithText("Grid video 2").performKeyInput { pressKey(Key.DirectionDown) }
+        compose.onNodeWithText("Grid video 5").assertIsFocused()
+
+        compose.onNodeWithText("Grid video 5").performKeyInput { pressKey(Key.DirectionLeft) }
+        compose.onNodeWithText("Grid video 4").assertIsFocused()
+
+        // The remote's OK button opens the focused result.
+        compose.onNodeWithText("Grid video 4").performKeyInput { pressKey(Key.DirectionCenter) }
+        assert(opened.contains("play:grid000004")) { "The remote's OK button did not open the focused result: $opened" }
+    }
+
+    /** Search results use the same multi-column grid as Home on tablets and TVs (#547). */
+    @Test
+    @Config(qualifiers = TV_LIGHT)
+    fun tvSearchResultGrid() {
+        val videos = (1..4).map {
+            VideoItem("grid00000$it", "Grid video $it", channelName = "Channel $it", channelAvatar = "", thumbnail = "")
+        }
+        val channel = ChannelItem("https://www.youtube.com/@fullspan", "fullspan", "Full span channel", avatar = null)
+        host { SearchResultGrid(videos + channel, emptyMap()) }
+        settle(500)
+        shot("tv_search_results")
+        val titles = compose.onAllNodes(hasText("Grid video ", substring = true)).fetchSemanticsNodes()
+        assert(titles.size >= 2) { "Search results did not render" }
+        val first = titles[0].boundsInRoot
+        val second = titles[1].boundsInRoot
+        assert(kotlin.math.abs(first.top - second.top) < 1f) { "The first two results are not on the same row: $first vs $second" }
+        assert(first.left < second.left) { "The second result is not to the right of the first: $first vs $second" }
+        val row = compose.onAllNodes(hasText("Full span channel", substring = true)).fetchSemanticsNodes().firstOrNull()?.boundsInRoot
+        assert(row != null) { "The channel row did not render" }
+        assert(row!!.width > first.width * 1.5f) { "The channel row does not span the grid: $row vs $first" }
+    }
+
     /** The whole app: Home feed, tabs and navigation, and the watch page with a real video. */
     @Test fun appTour() {
+        assumeLiveScreens()
         compose.setContent { StreamTubeRoot(c, hooks, emptyFlow(), emptyFlow(), emptyFlow()) }
-        waitFor(120_000) { exists(" views") }
+        waitFor(120_000, "the home feed") { exists(" views") }
         settle(8000)
         shot("app_home")
 
@@ -418,12 +918,12 @@ class ScreensTest {
         settle(2500)
         shot("app_search_suggestions")
         compose.onNode(hasSetTextAction()).performImeAction()
-        waitFor { exists("Rick Astley") }
+        waitFor(waitingFor = "search results for Rick Astley") { exists("Rick Astley") }
         settle(5000)
         shot("app_search_results")
 
         compose.onAllNodes(hasText("Never Gonna Give You Up", substring = true, ignoreCase = true) and !hasSetTextAction()).onFirst().performClick()
-        waitFor { exists("Subscribe") || exists("Subscribed") }
+        waitFor(waitingFor = "the watch page") { exists("Subscribe") || exists("Subscribed") }
         settle(8000)
         shot("app_watch")
 
@@ -431,7 +931,7 @@ class ScreensTest {
         settle(1500)
         assert(exists("Remove dislike") || compose.onAllNodes(hasContentDescription("Remove dislike")).fetchSemanticsNodes().isNotEmpty())
         compose.onAllNodes(hasText("Comments")).onFirst().performClick()
-        waitFor { exists("Newest") }
+        waitFor(waitingFor = "the comments card") { exists("Newest") }
         settle(5000)
         shot("app_watch_comments")
     }
@@ -453,6 +953,7 @@ class LightScreensTest {
     @org.junit.Before fun warmUp() = warmUpNativeGraphics()
 
     @Test fun homeLight() {
+        assumeLiveScreens()
         compose.setContent { StreamTubeRoot(c, hooks, emptyFlow(), emptyFlow(), emptyFlow()) }
         compose.waitUntil(120_000) { compose.onAllNodes(hasText(" views", substring = true)).fetchSemanticsNodes().isNotEmpty() }
         val end = System.currentTimeMillis() + 8000

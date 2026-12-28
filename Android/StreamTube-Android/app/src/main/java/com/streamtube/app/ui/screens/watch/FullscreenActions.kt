@@ -39,6 +39,9 @@ import com.streamtube.app.data.Rating
 import com.streamtube.app.player.PlayerState
 import com.streamtube.app.ui.LocalActions
 import com.streamtube.app.ui.LocalSettings
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
+import com.streamtube.app.R
 import com.streamtube.app.util.Format
 
 /** The row under the fullscreen seek bar, like YouTube's: like, dislike, comments, save, share. */
@@ -46,6 +49,7 @@ import com.streamtube.app.util.Format
 fun FullscreenActions(vm: WatchViewModel, state: PlayerState, onComments: () -> Unit, onSave: () -> Unit, onMore: () -> Unit = {}, commentsOpen: Boolean = false) {
     val actions = LocalActions.current
     val settings = LocalSettings.current
+    if (settings.hidePlayerActions) return
     val rating by vm.rating.collectAsState()
     val votes by vm.votes.collectAsState()
     val comments by vm.comments.collectAsState()
@@ -58,16 +62,16 @@ fun FullscreenActions(vm: WatchViewModel, state: PlayerState, onComments: () -> 
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         val likes = (d?.likeCount?.takeIf { it >= 0 } ?: votes?.likes)?.takeIf { it >= 0 }
-        FsButton(if (liked) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp, likes?.let { Format.compact(it + if (liked) 1 else 0) } ?: "Like") { vm.toggleLike() }
-        FsButton(if (disliked) Icons.Filled.ThumbDown else Icons.Outlined.ThumbDown, votes?.dislikes?.takeIf { it >= 0 }?.let { Format.compact(it + if (disliked) 1 else 0) } ?: "Dislike") { vm.toggleDislike() }
+        FsButton(if (liked) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp, likes?.let { Format.compact(LocalResources.current, it + if (liked) 1 else 0) } ?: stringResource(R.string.watch_like)) { vm.toggleLike() }
+        FsButton(if (disliked) Icons.Filled.ThumbDown else Icons.Outlined.ThumbDown, votes?.dislikes?.takeIf { it >= 0 }?.let { Format.compact(LocalResources.current, it + if (disliked) 1 else 0) } ?: stringResource(R.string.watch_dislike)) { vm.toggleDislike() }
         if (!settings.hideComments) {
-            val label = if (live != null) "Live chat" else comments?.state?.collectAsState()?.value?.countText ?: "Comments"
+            val label = if (live != null) stringResource(R.string.watch_live_chat) else comments?.state?.collectAsState()?.value?.countText ?: stringResource(R.string.watch_comments)
             FsButton(Icons.AutoMirrored.Outlined.Comment, label, selected = commentsOpen, onClick = onComments)
         }
-        FsButton(Icons.AutoMirrored.Outlined.PlaylistAdd, "Save", onClick = onSave)
-        state.current?.let { v -> FsButton(Icons.AutoMirrored.Outlined.Reply, "Share", mirrorIcon = true) { actions.share(v.title, v.url) } }
+        FsButton(Icons.AutoMirrored.Outlined.PlaylistAdd, stringResource(R.string.watch_save), onClick = onSave)
+        state.current?.let { v -> FsButton(Icons.AutoMirrored.Outlined.Reply, stringResource(R.string.watch_share), mirrorIcon = true) { actions.share(v.title, v.url) } }
         if (state.details?.related?.any { it is com.streamtube.app.data.model.VideoItem } == true) {
-            FsButton(Icons.Filled.KeyboardArrowUp, "More videos", onClick = onMore)
+            FsButton(Icons.Filled.KeyboardArrowUp, stringResource(R.string.watch_more_videos), onClick = onMore)
         }
     }
 }

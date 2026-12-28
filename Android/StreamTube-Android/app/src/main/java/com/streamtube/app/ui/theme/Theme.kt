@@ -4,10 +4,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.ripple.RippleAlpha
 import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RippleConfiguration
+import androidx.compose.material3.RippleDefaults
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -17,7 +22,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -29,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import com.streamtube.app.data.prefs.AppSettings
+import com.streamtube.app.ui.rememberFocusRingIndication
 
 /** Colors outside Material's scheme that the YouTube-style UI needs. */
 @Immutable
@@ -156,19 +162,30 @@ fun isAppDark(settings: AppSettings): Boolean = when (settings.theme) {
 private val NavBarLightScrim = 0xe6FFFFFF.toInt()
 private val NavBarDarkScrim = 0x801B1B1B.toInt()
 
+// Material's focused state layer is only 10% opaque: too faint to follow with a D-pad,
+// especially on the light theme (#547). Stock Material controls only get this stronger layer,
+// because they draw their own ripple; the app's clickables also draw a focus ring.
+private val TvRippleConfiguration = RippleConfiguration(
+    rippleAlpha = RippleAlpha(
+        draggedAlpha = RippleDefaults.RippleAlpha.draggedAlpha,
+        focusedAlpha = 0.3f,
+        hoveredAlpha = RippleDefaults.RippleAlpha.hoveredAlpha,
+        pressedAlpha = RippleDefaults.RippleAlpha.pressedAlpha,
+    ),
+)
+
 @Composable
 @Suppress("DEPRECATION")
 fun StreamTubeTheme(settings: AppSettings, content: @Composable () -> Unit) {
     val dark = isAppDark(settings)
-    val accent = Color(settings.accent)
-    val context = LocalContext.current
     // The app theme can differ from the system one (for example Dark in a light
     // system), so the status and navigation bar icons and the navigation bar scrim
     // have to follow the app.
     val view = LocalView.current
     if (!view.isInEditMode) {
-        SideEffect {
-            val window = view.context.findActivity()?.window ?: return@SideEffect
+        // Only when the theme changes: StatusBarOverVideo has the say after that.
+        LaunchedEffect(view, dark) {
+            val window = view.context.findActivity()?.window ?: return@LaunchedEffect
             // `enableEdgeToEdge()` in onCreate() follows the system theme. Follow the
             // app theme instead, so a dark app on a light system doesn't get a light
             // navigation bar scrim behind its light icons (and the reverse). The
@@ -182,6 +199,35 @@ fun StreamTubeTheme(settings: AppSettings, content: @Composable () -> Unit) {
             controller.isAppearanceLightNavigationBars = !dark
         }
     }
+    AppColors(settings, dark, content)
+}
+
+/** Dark colours whatever the app's theme is, for controls over a video. */
+@Composable
+fun OverVideoTheme(settings: AppSettings, active: Boolean = true, content: @Composable () -> Unit) {
+    if (active) AppColors(settings, dark = true, content) else content()
+}
+
+/** Light status bar icons while something black is behind them: Shorts, or the open player. */
+@Composable
+fun StatusBarOverVideo(settings: AppSettings, overVideo: Boolean, navBarToo: Boolean) {
+    val dark = isAppDark(settings)
+    val view = LocalView.current
+    if (view.isInEditMode) return
+    LaunchedEffect(view, overVideo, navBarToo, dark) {
+        val window = view.context.findActivity()?.window ?: return@LaunchedEffect
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = if (dark || navBarToo) NavBarDarkScrim else NavBarLightScrim
+        val controller = WindowCompat.getInsetsController(window, view)
+        controller.isAppearanceLightStatusBars = !dark && !overVideo
+        controller.isAppearanceLightNavigationBars = !dark && !navBarToo
+    }
+}
+
+@Composable
+private fun AppColors(settings: AppSettings, dark: Boolean, content: @Composable () -> Unit) {
+    val accent = Color(settings.accent)
+    val context = LocalContext.current
     var scheme = if (dark) darkScheme(accent, settings.amoled) else lightScheme(accent)
     if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val dyn = if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
@@ -213,9 +259,14 @@ fun StreamTubeTheme(settings: AppSettings, content: @Composable () -> Unit) {
     )
     CompositionLocalProvider(LocalExtraColors provides extra) {
         MaterialTheme(colorScheme = scheme, typography = AppTypography, shapes = AppShapes) {
-            // Screens draw straight onto the window background, so give plain text the
+            // Screens draw straight onto the window background, so plain text also needs the
             // theme's on-surface colour instead of Compose's black default.
-            CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides scheme.onSurface, content = content)
+            CompositionLocalProvider(
+                LocalIndication provides rememberFocusRingIndication(),
+                LocalRippleConfiguration provides TvRippleConfiguration,
+                androidx.compose.material3.LocalContentColor provides scheme.onSurface,
+                content = content,
+            )
         }
     }
 }

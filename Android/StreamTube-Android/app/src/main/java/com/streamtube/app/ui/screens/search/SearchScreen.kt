@@ -19,8 +19,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -33,7 +38,7 @@ import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
+import com.streamtube.app.ui.components.Spinner
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,7 +54,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.streamtube.app.data.innertube.SearchFilters
-import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -78,7 +82,9 @@ import com.streamtube.app.data.model.VideoItem
 import com.streamtube.app.ui.ListState
 import com.streamtube.app.ui.LocalActions
 import com.streamtube.app.ui.LocalContainer
+import com.streamtube.app.ui.LocalSettings
 import com.streamtube.app.ui.Pager
+import com.streamtube.app.ui.focusClickable
 import com.streamtube.app.ui.components.ChannelRow
 import com.streamtube.app.ui.components.ChipRow
 import com.streamtube.app.ui.components.ErrorState
@@ -280,9 +286,12 @@ private fun Results(vm: SearchViewModel) {
     var sheet by remember { mutableStateOf(false) }
     val cf by vm.contentFilter.collectAsState()
     val progress by vm.progress.collectAsState()
-    val listState = rememberLazyListState()
-    listState.OnNearEnd { vm.loadMore() }
+    val settings = LocalSettings.current
+    val gridState = rememberLazyGridState()
     val items = remember(state.items, cf) { cf?.apply(state.items, allowShorts = true) ?: state.items }
+    // A full-width phone card becomes a screen-sized thumbnail on a TV. The grid keeps cards at a
+    // readable size and shows several per row on tablets and TVs (#547), like Home and Subscriptions.
+    val columns = if (settings.gridColumns > 0) GridCells.Fixed(settings.gridColumns) else GridCells.Adaptive(340.dp)
     if (sheet) FiltersSheet(filters, onDismiss = { sheet = false }) { vm.setFilters(it); sheet = false }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -290,20 +299,56 @@ private fun Results(vm: SearchViewModel) {
             ChipRow(SearchFilter.entries.map { it.label }, filter.ordinal, { vm.setFilter(SearchFilter.entries[it]) }, contentPadding = PaddingValues(start = 4.dp, end = 12.dp))
         }
         when {
-            state.loading && state.items.isEmpty() -> Column { repeat(4) { VideoCardSkeleton() } }
+            state.loading && state.items.isEmpty() -> LazyVerticalGrid(columns, contentPadding = PaddingValues(bottom = 16.dp), userScrollEnabled = false) {
+                items(6) { VideoCardSkeleton() }
+            }
             state.error != null && state.items.isEmpty() -> ErrorState(state.error!!, onRetry = { vm.retry() })
             state.loaded && items.isEmpty() -> StateMessage(Icons.Outlined.SearchOff, "No results", "Try different keywords or remove filters.")
-            else -> LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
-                items(items, key = { it.key }) { item ->
-                    when (item) {
-                        is VideoItem -> VideoCard(item, Modifier.animateItem(), progress = progress[item.id] ?: 0f, queue = null)
-                        is ChannelItem -> ChannelRow(item)
-                        is PlaylistItem -> PlaylistRow(item)
-                    }
-                }
-                if (state.loadingMore) item { Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(28.dp)) } }
-                if (state.moreError != null) item { ErrorState(state.moreError!!, onRetry = { vm.retryMore() }) }
+            else -> SearchResultGrid(
+                items = items,
+                progress = progress,
+                columns = columns,
+                gridState = gridState,
+                loadingMore = state.loadingMore,
+                moreError = state.moreError,
+                onLoadMore = { vm.loadMore() },
+                onRetryMore = { vm.retryMore() },
+            )
+        }
+    }
+}
+
+/** The paged result grid; separate from [Results] so the wide-screen layout is testable offline. */
+@Composable
+internal fun SearchResultGrid(
+    items: List<ContentItem>,
+    progress: Map<String, Float>,
+    modifier: Modifier = Modifier,
+    columns: GridCells = GridCells.Adaptive(340.dp),
+    gridState: LazyGridState = rememberLazyGridState(),
+    loadingMore: Boolean = false,
+    moreError: String? = null,
+    onLoadMore: () -> Unit = {},
+    onRetryMore: () -> Unit = {},
+) {
+    gridState.OnNearEnd { onLoadMore() }
+    LazyVerticalGrid(columns = columns, state = gridState, modifier = modifier, contentPadding = PaddingValues(bottom = 16.dp)) {
+        items(
+            items = items,
+            key = { it.key },
+            span = { item -> if (item is VideoItem) GridItemSpan(1) else GridItemSpan(maxLineSpan) },
+        ) { item ->
+            when (item) {
+                is VideoItem -> VideoCard(item, Modifier.animateItem(), progress = progress[item.id] ?: 0f, queue = null)
+                is ChannelItem -> ChannelRow(item)
+                is PlaylistItem -> PlaylistRow(item)
             }
+        }
+        if (loadingMore) item(span = { GridItemSpan(maxLineSpan) }) {
+            Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) { Spinner(Modifier.size(28.dp)) }
+        }
+        if (moreError != null) item(span = { GridItemSpan(maxLineSpan) }) {
+            ErrorState(moreError, onRetry = onRetryMore)
         }
     }
 }
@@ -313,7 +358,7 @@ private fun FilterButton(active: Int, onClick: () -> Unit) {
     Box(
         Modifier.padding(start = 12.dp, end = 4.dp).height(32.dp).clip(RoundedCornerShape(8.dp))
             .background(if (active > 0) MaterialTheme.colorScheme.onSurface else StreamTubeTheme.extra.chip)
-            .clickable(onClick = onClick).padding(horizontal = 10.dp),
+            .focusClickable(RoundedCornerShape(8.dp), onClick = onClick).padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {

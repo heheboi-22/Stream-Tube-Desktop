@@ -52,9 +52,72 @@ pub enum KeyboardFeedback {
 const SEEK_DISK_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
 const BACK_CACHE_SIZE: &str = "12MiB";
 
+/// Forward cache: "Read further ahead" keeps about 20 minutes of a 1080p video.
+fn cache_bytes(s: &store::Settings) -> &'static str {
+    if s.read_ahead { "400MiB" } else { "48MiB" }
+}
+
+fn cache_secs(s: &store::Settings) -> &'static str {
+    if s.read_ahead { "1200" } else { "40" }
+}
+
+/// Picture presets: (key, label, [brightness, tint hue in degrees, tint strength, unused]).
+/// The look is a layer drawn over the picture, not a video filter: it costs no
+/// CPU and leaves the video itself (and screenshots) untouched.
+pub const PICTURE_PRESETS: &[(&str, &str, [i32; 4])] = &[
+    ("normal", "Normal", [0, 0, 0, 0]),
+    ("brighter", "Brighter", [30, 0, 0, 0]),
+    ("darker", "Darker", [-30, 0, 0, 0]),
+    ("warm", "Warm", [0, 30, 20, 0]),
+    ("cool", "Cool", [0, 210, 20, 0]),
+    ("sepia", "Sepia", [-10, 35, 35, 0]),
+];
+
+/// The adjustments in the Picture panel, in the order of `picture_adjust`.
+pub const PICTURE_ADJUSTMENTS: [&str; 3] = ["Brightness", "Hue", "Tint strength"];
+
+fn picture_values(preset: &str) -> Option<[i32; 4]> {
+    PICTURE_PRESETS.iter().find(|p| p.0 == preset).map(|p| p.2)
+}
+
+/// The adjustment values, as the panel shows them.
+pub fn picture_all(s: &store::Settings) -> [i32; 3] {
+    let a = picture_values(&s.picture_preset).unwrap_or(s.picture_adjust);
+    [a[0].clamp(-100, 100), a[1].rem_euclid(360), a[2].clamp(0, 100)]
+}
+
+fn picture_preset_for(v: [i32; 4]) -> &'static str {
+    PICTURE_PRESETS.iter().find(|p| p.2 == v).map(|p| p.0).unwrap_or("custom")
+}
+
+/// The label of the current picture look, for the Picture row in the settings menu.
+pub fn picture_label(s: &store::Settings) -> &'static str {
+    PICTURE_PRESETS.iter().find(|p| p.0 == s.picture_preset).map(|p| p.1).unwrap_or("Custom")
+}
+
+/// The layers drawn over the picture for the current look: a white or black one
+/// for the brightness, then a coloured one for the tint. Empty for a normal picture.
+pub fn picture_layers(s: &store::Settings) -> Vec<gpui::Hsla> {
+    let [b, hue, strength] = picture_all(s);
+    let mut layers = Vec::new();
+    if b > 0 {
+        layers.push(gpui::hsla(0., 0., 1., b as f32 / 100.0 * 0.5));
+    } else if b < 0 {
+        layers.push(gpui::hsla(0., 0., 0., -b as f32 / 100.0 * 0.75));
+    }
+    if strength > 0 {
+        layers.push(gpui::hsla(hue as f32 / 360.0, 1.0, 0.5, strength as f32 / 100.0 * 0.4));
+    }
+    layers
+}
+
 /// The caption margin (mpv's 720-line scale) while the controls are hidden.
 pub const CAPTION_MARGIN: u32 = 40;
 const CAPTION_SIDE_MARGIN: u32 = 48;
+
+/// How long a hidden window or background tab keeps decoding: turning video back on
+/// makes mpv fetch and buffer again, which also interrupts the sound (#427, #707).
+const STOP_VIDEO_AFTER: Duration = Duration::from_secs(60);
 
 pub struct Player {
     /// where captions sit above the bottom edge (see [`Player::set_caption_margin`])
@@ -64,6 +127,9 @@ pub struct Player {
     mpv: Option<Arc<Mpv>>,
     engine_generation: u64,
     foreground: bool,
+    /// This player's tab has been in the background for a while, so its video is off.
+    tab_parked: bool,
+    park_generation: u64,
     in_pip: bool,
     /// the main window is minimized or hidden in the tray (see `set_window_hidden`)
     window_hidden: bool,
@@ -89,6 +155,7 @@ pub struct Player {
     seek_cache_target: Option<(f64, f64)>,
     seek_disk_bytes: u64,
     preloaded_until: f64,
+    opening: Option<super::proxy::OpeningGuard>,
     pub volume: f64,
     pub muted: bool,
     pub rotation: u16,
@@ -106,7 +173,7 @@ pub struct Player {
     old_frames: Vec<Arc<RenderImage>>,
     pub video_size: (f64, f64),
     pub segments: Vec<Segment>,
-    skipped: HashSet<String>,
+    skipped: SbSkips,
     pub sb_prompt: Option<Segment>,
     muted_by_sb: bool,
     /// when the ambient colour last changed (see `MpvEvent::Frame`)
@@ -196,6 +263,27 @@ pub(crate) fn tab_players(cx: &App) -> Vec<Entity<Player>> {
 /// How many videos back "previous" can go.
 const PLAYED_BEFORE_LIMIT: usize = 50;
 
+/// SponsorBlock segments that were already auto-skipped in this playthrough.
+/// Seeking back into one must not skip it again: that is how the "Unskip"
+/// toast lets the viewer watch what was cut. A loop or a replay starts a new
+/// playthrough and re-arms every segment (#607). An A-B repeat deliberately
+/// keeps the state: re-arming inside a section the viewer chose to repeat
+/// would skip it again on every pass and fight the loop.
+#[derive(Default)]
+struct SbSkips(HashSet<String>);
+
+impl SbSkips {
+    fn begin_playthrough(&mut self) {
+        self.0.clear();
+    }
+
+    /// Claims the segment for this playthrough, returning whether it should be
+    /// skipped now. A segment already claimed stays playable on later seeks.
+    fn claim(&mut self, uuid: &str) -> bool {
+        self.0.insert(uuid.to_string())
+    }
+}
+
 pub fn enqueue(v: VideoItem, cx: &mut App) {
     player(cx).update(cx, |p, cx| {
         if p.video.is_none() {
@@ -256,6 +344,22 @@ fn audio_filter(eq: &str, normalize: bool, loudness_db: Option<f64>) -> String {
 }
 
 #[cfg(test)]
+mod sponsorblock_skip_tests {
+    use super::SbSkips;
+
+    #[test]
+    fn a_new_playthrough_rearms_segments_that_were_skipped() {
+        let mut skips = SbSkips::default();
+        assert!(skips.claim("intro"));
+        // seeking back into the segment keeps it playable through "Unskip"
+        assert!(!skips.claim("intro"));
+        skips.begin_playthrough();
+        assert!(skips.claim("intro"));
+        assert!(!skips.claim("intro"));
+    }
+}
+
+#[cfg(test)]
 mod audio_filter_tests {
     use super::{audio_filter, eq_filter};
 
@@ -293,6 +397,8 @@ impl Player {
             mpv: None,
             engine_generation: 0,
             foreground: true,
+            tab_parked: false,
+            park_generation: 0,
             in_pip: false,
             window_hidden: false,
             hide_generation: 0,
@@ -314,6 +420,7 @@ impl Player {
             seek_cache_target: None,
             seek_disk_bytes: 0,
             preloaded_until: 0.0,
+            opening: None,
             volume: s.volume,
             muted: false,
             rotation: 0,
@@ -329,7 +436,7 @@ impl Player {
             old_frames: Vec::new(),
             video_size: (16.0, 9.0),
             segments: Vec::new(),
-            skipped: HashSet::new(),
+            skipped: SbSkips::default(),
             sb_prompt: None,
             muted_by_sb: false,
             ambient_at: std::time::Instant::now(),
@@ -405,6 +512,22 @@ impl Player {
             crate::idle_inhibit::set_playing(cx, Some(false), None);
         }
         self.foreground = active;
+        self.park_generation = self.park_generation.wrapping_add(1);
+        if active {
+            self.tab_parked = false;
+        } else if !self.tab_parked {
+            let generation = self.park_generation;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(STOP_VIDEO_AFTER).await;
+                let _ = this.update(cx, |p, cx| {
+                    if p.park_generation == generation {
+                        p.tab_parked = true;
+                        p.update_video_output(cx);
+                    }
+                });
+            })
+            .detach();
+        }
         self.update_video_output(cx);
     }
 
@@ -432,7 +555,7 @@ impl Player {
     /// The picture is on screen somewhere: decoding and converting frames nobody
     /// sees (a background tab, a minimized or tray-hidden window) only costs CPU and GPU.
     fn video_visible(&self) -> bool {
-        (self.foreground && !self.window_hidden) || self.in_pip
+        (!self.tab_parked && !self.window_hidden) || self.in_pip
     }
 
     /// Background play with the window minimized or in the tray: audio goes on,
@@ -441,7 +564,6 @@ impl Player {
     /// turning video back on makes mpv refetch and rebuffer it, so a quick
     /// minimize and restore would otherwise stall on a black picture (#427).
     pub(crate) fn set_window_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        const STOP_VIDEO_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
         self.hide_generation = self.hide_generation.wrapping_add(1);
         if !hidden {
             if self.window_hidden {
@@ -545,11 +667,7 @@ impl Player {
         let prefer_gpu = std::env::var_os("STREAMTUBE_FORCE_SW_RENDER").is_none();
         #[cfg(not(target_os = "linux"))]
         let prefer_gpu = false;
-        let hw = if s.hwdec {
-            if prefer_gpu { "auto" } else { "auto-copy" }
-        } else {
-            "no"
-        };
+        let hw = store::hwdec_value(&s.hwdec);
         let opts: Vec<(&str, &str)> = vec![
             ("vo", "libmpv"),
             ("vid", if self.video_visible() { "auto" } else { "no" }),
@@ -562,9 +680,9 @@ impl Player {
             ("input-vo-keyboard", "no"),
             ("osc", "no"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "48MiB"),
+            ("demuxer-max-bytes", cache_bytes(&s)),
             ("demuxer-max-back-bytes", BACK_CACHE_SIZE),
-            ("demuxer-readahead-secs", "40"),
+            ("demuxer-readahead-secs", cache_secs(&s)),
             ("network-timeout", "20"),
             ("user-agent", ua),
             ("volume", &vol),
@@ -575,6 +693,7 @@ impl Player {
             ("sub-font-size", "42"),
             ("sub-border-size", "2.5"),
             ("sub-auto", "no"),
+            ("sub-use-margins", "no"),
             ("osd-level", "0"),
             // software render path: convert colors only, never scale on the CPU
             ("zimg-fast", "yes"),
@@ -597,6 +716,7 @@ impl Player {
             "af".into(),
             audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
         ));
+        opts_owned.push(("vf".into(), rotation_filter(self.rotation).into()));
         // Embedded libmpv can have no default cache directory.
         let cache_dir = store::data_dir().join("playback-cache");
         let cache_dir = match std::fs::create_dir_all(&cache_dir) {
@@ -626,7 +746,7 @@ impl Player {
         }
         match created {
             Ok(m) => {
-                if s.hwdec && prefer_gpu && !m.is_gpu_render() {
+                if hw == "auto" && prefer_gpu && !m.is_gpu_render() {
                     m.set("hwdec", "auto-copy");
                 }
                 self.mpv = Some(m.clone());
@@ -805,6 +925,9 @@ impl Player {
                 cx.notify();
             }
             MpvEvent::Prop(name, val) => {
+                if crate::player::proxy::take_translation_refused() {
+                    toast(cx, translate("YouTube isn't translating captions right now, so these are the original ones"));
+                }
                 // While frames are flowing, the frame event already redraws the player;
                 // only redraw for clock/cache updates when no video frames arrive.
                 // A hidden window shows no clock either: a couple of updates a second do.
@@ -869,6 +992,7 @@ impl Player {
                     ("speed", PropValue::Double(s)) => self.speed = s,
                     ("volume", PropValue::Double(v)) => self.volume = v,
                     ("container-fps", PropValue::Double(f)) => self.fps = f,
+                    ("audio-device-list", PropValue::Str(_)) if self.video.is_some() => self.recover_audio(cx),
                     // a SponsorBlock mute segment isn't the user muting: keep `muted` the
                     // user's own choice, or leaving the segment never unmutes (#322)
                     ("mute", PropValue::Flag(m)) if !self.muted_by_sb => self.muted = m,
@@ -919,7 +1043,7 @@ impl Player {
             if let Some(report) = &self.history_report {
                 report.progress(self.time, true, true);
             }
-            self.seek_to(0.0);
+            self.seek_to_start();
             self.set_paused(false, cx);
             return;
         }
@@ -936,6 +1060,39 @@ impl Player {
         }
         cx.emit(PlayerEvent::Ended);
         self.sync_idle(cx);
+    }
+
+    /// A removed or private video doesn't hold up the rest of the queue: its message
+    /// shows for a moment, then the next one plays.
+    fn skip_unavailable(&mut self, cx: &mut Context<Self>) {
+        let Some(pos) = self.queue_pos.filter(|p| p + 1 < self.queue.len()) else { return };
+        let serial = self.load_serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |p, cx| {
+                if p.load_serial == serial && p.queue_pos == Some(pos) && p.error.is_some() {
+                    p.play_queue_index(pos + 1, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// mpv gives up on sound once the last output device is gone (headphones pulled
+    /// out of a PC without speakers). Start it again when a device is back (#507).
+    fn recover_audio(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // a device is listed a little before it can be opened
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |p, _| {
+                let Some(mpv) = p.mpv.as_ref().filter(|_| p.video.is_some() && !p.loading) else { return };
+                if mpv.get_string("current-ao").is_none_or(|ao| ao.is_empty()) {
+                    mpv.set("aid", "auto");
+                    let _ = mpv.command(&["ao-reload"]);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn play_queue_index(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -1085,12 +1242,7 @@ impl Player {
     }
 
     pub fn shuffle_queue(&mut self, cx: &mut Context<Self>) {
-        use rand::seq::SliceRandom;
-        let cur = self.queue_pos.and_then(|i| self.queue.get(i).cloned());
-        self.queue.shuffle(&mut rand::rng());
-        if let Some(c) = cur {
-            self.queue_pos = self.queue.iter().position(|v| v.id == c.id);
-        }
+        self.queue_pos = shuffle_from(&mut self.queue, self.queue_pos);
         self.queue_shuffle = true;
         self.queue_scroll_y = None;
         cx.emit(PlayerEvent::QueueChanged);
@@ -1200,8 +1352,7 @@ impl Player {
                 continue;
             }
             match action {
-                "skip" if !self.skipped.contains(&seg.uuid) => {
-                    self.skipped.insert(seg.uuid.clone());
+                "skip" if self.skipped.claim(&seg.uuid) => {
                     let back_to = seg.start;
                     self.seek_to(seg.end);
                     let server = s.sponsorblock_server.clone();
@@ -1302,6 +1453,7 @@ impl Player {
         self.playback_timing = std::env::var_os("STREAMTUBE_PLAYBACK_TIMING").map(|_| ("open", Instant::now()));
         self.keyboard_feedback = None;
         self.preloaded_until = 0.0;
+        self.opening = None;
         self.set_playback_ready(false, cx);
         self.save_progress(true);
         self.finish_playback_history();
@@ -1322,6 +1474,9 @@ impl Player {
         let serial = self.load_serial;
         self.video = Some(video.clone());
         self.loading = true;
+        // a new video starts playing; pausing it while it loads is kept
+        mpv.set_flag("pause", false);
+        self.update_paused(false);
         self.error = None;
         self.time = 0.0;
         self.last_progress_save = 0.0;
@@ -1330,7 +1485,7 @@ impl Player {
         self.ab_a = None;
         self.ab_b = None;
         self.segments.clear();
-        self.skipped.clear();
+        self.skipped.begin_playthrough();
         self.sb_prompt = None;
         self.streams = None;
         self.storyboard = None;
@@ -1360,7 +1515,7 @@ impl Player {
         let s = store::settings_snapshot();
         let id = video.id.clone();
         let refresh = if s.resume_playback && start.is_none() && !video.is_short {
-            crate::ui::history::refresh_for_playback(cx)
+            crate::ui::history::refresh_for_playback(cx).map(|refresh| (refresh, Instant::now()))
         } else {
             None
         };
@@ -1395,10 +1550,10 @@ impl Player {
             let streams_id = id.clone();
             let res = blocking(move || streams::get_streams(&streams_id)).await;
             if res.is_ok() {
-                if let Some(refresh) = refresh {
+                if let Some((refresh, started)) = refresh {
                     // Use fresher cross-device progress if it arrives shortly.
                     // A slow history endpoint must not hold up playback.
-                    let limit = cx.background_executor().timer(std::time::Duration::from_millis(1200));
+                    let limit = cx.background_executor().timer(history_wait(started.elapsed()));
                     let _ = futures::future::select(refresh, Box::pin(limit)).await;
                 }
             }
@@ -1437,7 +1592,14 @@ impl Player {
                         p.streams_fetched_at = Some(Instant::now());
                         // default caption
                         let s = store::settings_snapshot();
-                        let resume = start.or_else(|| s.resume_playback.then(|| store::resume_position(&id)).flatten());
+                        // a live stream starts at the live edge, like youtube.com: never
+                        // where an earlier visit left it, which is minutes or hours behind
+                        let live = p.streams.as_ref().is_some_and(|i| i.is_live);
+                        let resume = if live {
+                            None
+                        } else {
+                            start.or_else(|| s.resume_playback.then(|| store::resume_position(&id)).flatten())
+                        };
                         p.caption = if s.captions_enabled {
                             p.streams.as_ref().and_then(|i| pick_caption(i, &s.captions_lang))
                         } else {
@@ -1452,11 +1614,15 @@ impl Player {
                             .or_else(|| s.last_speed.filter(|_| s.remember_speed))
                             .unwrap_or(s.default_speed);
                         p.speed = speed;
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, true, cx);
                     }
                     Err(e) => {
+                        let e = e.to_string();
                         p.loading = false;
-                        p.error = Some(e.to_string());
+                        if streams::is_unavailable(&e) {
+                            p.skip_unavailable(cx);
+                        }
+                        p.error = Some(e);
                     }
                 }
                 p.sync_idle(cx);
@@ -1535,6 +1701,7 @@ impl Player {
     /// The built-in streams failed to open: fetch them again through yt-dlp.
     fn fallback_to_ytdlp(&mut self, cx: &mut Context<Self>) {
         self.preloaded_until = 0.0;
+        self.opening = None;
         self.fallback_tried = true;
         let Some(id) = self.video.as_ref().map(|v| v.id.clone()) else { return };
         streams::invalidate(&id);
@@ -1574,6 +1741,7 @@ impl Player {
         self.cache_ranges = None;
         self.cache_time = 0.0;
         self.preloaded_until = 0.0;
+        self.opening = None;
         self.frame_progress = None;
         self.fps = 0.0;
         self.set_playback_ready(false, cx);
@@ -1583,9 +1751,10 @@ impl Player {
         }
         self.hold_picture = Some(mpv.presented_frames());
         let s = store::settings_snapshot();
-        // The static loudness offset belongs to this video, so refresh the
-        // filter chain before a new file starts; it costs no lookahead.
+        // The static loudness offset and per-video rotation belong to this video,
+        // so refresh both filter chains before a new file starts.
         mpv.set("af", &audio_filter(&s.eq_preset, s.normalize_volume, info.loudness_db));
+        mpv.set("vf", rotation_filter(self.rotation));
         let is_short = self.video.as_ref().is_some_and(|v| v.is_short) && !info.is_live;
         let selection = streams::playback_stream(
             &info,
@@ -1601,7 +1770,13 @@ impl Player {
                 let audio = streams::hls_audio_choice(&info, self.audio_track.as_deref());
                 let source = super::proxy::playback_hls(url, self.quality, audio.as_deref(), self.recovering_picture);
                 if !is_short && !info.is_live && source != url {
-                    super::proxy::prefetch_opening(url, self.quality, audio.as_deref(), self.recovering_picture, start.unwrap_or(0.0));
+                    self.opening = Some(super::proxy::prefetch_opening(
+                        url,
+                        self.quality,
+                        audio.as_deref(),
+                        self.recovering_picture,
+                        start.unwrap_or(0.0),
+                    ));
                 }
                 if is_short && !self.recovering_picture && source != url && start.unwrap_or(0.0) == 0.0 {
                     opening = super::shorts_preload::hls_opening_seconds(
@@ -1636,7 +1811,7 @@ impl Player {
             return;
         };
         let was_paused = self.paused;
-        let mut opts = vec![format!("speed={}", self.speed), format!("video-rotate={}", self.rotation)];
+        let mut opts = vec![format!("speed={}", self.speed)];
         if self.recovering_picture {
             opts.push("hwdec=no".into());
         } else if info.hls_only && !info.is_live {
@@ -1758,16 +1933,22 @@ impl Player {
         let s = store::settings_snapshot();
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
-            let hw = if s.hwdec {
-                if m.is_gpu_render() { "auto" } else { "auto-copy" }
-            } else {
-                "no"
-            };
+            #[cfg(target_os = "linux")]
+            let prefer_gpu = std::env::var_os("STREAMTUBE_FORCE_SW_RENDER").is_none();
+            #[cfg(not(target_os = "linux"))]
+            let prefer_gpu = false;
+            let hw = store::hwdec_value(&s.hwdec);
+            let hw = if hw == "auto" && prefer_gpu && !m.is_gpu_render() { "auto-copy" } else { hw };
             m.set("hwdec", hw);
             m.set(
                 "af",
                 &audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
             );
+        }
+        if let Some(m) = &self.mpv {
+            // the demuxer reads these when a video opens, so they apply from the next one
+            m.set("demuxer-max-bytes", cache_bytes(&s));
+            m.set("demuxer-readahead-secs", cache_secs(&s));
         }
         self.apply_caption_style();
         if self.video.is_some() {
@@ -1794,6 +1975,8 @@ impl Player {
         let (Some(mpv), Some(info)) = (&self.mpv, &self.streams) else { return };
         let _ = mpv.command(&["sub-remove"]);
         if let Some(c) = self.caption.and_then(|i| info.captions.get(i)) {
+            let translated = translated_caption(c, &crate::store::settings_snapshot().caption_translate);
+            let c = translated.as_ref().unwrap_or(c);
             let url = if !info.is_live {
                 // mpv 0.42+ built with subrandr renders YouTube's styled srv3 captions; others get plain text.
                 crate::player::proxy::local_caption(c, mpv.get_string("subrandr-version").is_some())
@@ -1813,7 +1996,7 @@ impl Player {
         self.apply_caption();
         if let Some(i) = idx {
             if let Some(c) = self.streams.as_ref().and_then(|s| s.captions.get(i)) {
-                let lang = strip_orig_suffix(&c.lang).split('-').next().unwrap_or("en").to_string();
+                let lang = caption_pref(&c.lang);
                 store::update_settings(|s| {
                     s.captions_enabled = true;
                     s.captions_lang = lang;
@@ -1875,6 +2058,9 @@ impl Player {
     }
 
     pub fn set_audio_track(&mut self, lang: Option<String>, cx: &mut Context<Self>) {
+        if self.audio_track == lang {
+            return;
+        }
         self.audio_track = lang;
         let t = self.time;
         self.load_current(Some(t), true, cx);
@@ -2013,7 +2199,7 @@ impl Player {
             if let Some(video) = &self.video {
                 self.history_report = crate::api::web::PlaybackReport::new(video.id.clone(), self.load_serial);
             }
-            self.seek_to(0.0);
+            self.seek_to_start();
             self.set_paused(false, cx);
             return;
         }
@@ -2070,6 +2256,13 @@ impl Player {
         self.seek(t, "absolute+exact");
     }
 
+    /// Replays the current video from the start as a new playthrough, so
+    /// SponsorBlock segments may auto-skip again. Plain seeks deliberately do not.
+    pub(crate) fn seek_to_start(&mut self) {
+        self.skipped.begin_playthrough();
+        self.seek_to(0.0);
+    }
+
     pub fn seek_interactive(&mut self, t: f64) {
         // Landing on a keyframe avoids fetching and decoding an extra GOP
         // before showing the picture after a large jump through an HLS VOD.
@@ -2083,6 +2276,7 @@ impl Player {
         self.playback_timing = std::env::var_os("STREAMTUBE_PLAYBACK_TIMING").map(|_| ("seek", Instant::now()));
         self.frame_progress = None;
         self.preloaded_until = 0.0;
+        self.opening = None;
         let t = clamp_seek(t, self.duration);
         if (t < self.time || self.seek_cache_target.is_some()) && !self.loading
             && self.seek_disk_bytes < SEEK_DISK_CACHE_LIMIT && self.streams.as_ref().is_some_and(|s| !s.is_live)
@@ -2215,6 +2409,31 @@ impl Player {
         if store::settings_snapshot().volume != value {
             store::update_settings(|s| s.volume = value);
         }
+    }
+
+    /// Picks a picture preset from the Picture menu ("custom" keeps the adjustments).
+    pub fn set_picture_preset(&mut self, preset: &str) {
+        let values = picture_values(preset);
+        store::update_settings(|s| {
+            s.picture_preset = preset.to_string();
+            if let Some(v) = values {
+                s.picture_adjust = v;
+            }
+        });
+    }
+
+    /// Nudges one picture adjustment (an index into PICTURE_ADJUSTMENTS).
+    pub fn adjust_picture(&mut self, which: usize, delta: i32) {
+        store::update_settings(|s| {
+            let mut v = picture_all(s);
+            v[which] = match which {
+                1 => (v[1] + delta).rem_euclid(360),
+                2 => (v[2] + delta).clamp(0, 100),
+                _ => (v[0] + delta).clamp(-100, 100),
+            };
+            s.picture_adjust = [v[0], v[1], v[2], 0];
+            s.picture_preset = picture_preset_for(s.picture_adjust).to_string();
+        });
     }
 
     pub fn set_eq_preset(&mut self, preset: &str) {
@@ -2378,9 +2597,18 @@ impl Player {
     }
 
     pub fn set_rotation(&mut self, degrees: u16) {
+        let degrees = degrees % 360;
+        if self.rotation == degrees {
+            return;
+        }
         self.rotation = degrees;
+        self.auto_crop = Default::default();
         if let Some(mpv) = &self.mpv {
-            mpv.set("video-rotate", &degrees.to_string());
+            mpv.set("vf", rotation_filter(degrees));
+            if self.paused && !self.loading && !self.is_live() {
+                let _ = mpv.command(&["seek", "0", "relative+exact"]);
+            }
+            mpv.redraw();
         }
     }
 
@@ -2490,14 +2718,30 @@ impl Player {
         if let Some(m) = &self.mpv {
             let dir = dirs::picture_dir().unwrap_or_else(std::env::temp_dir).join("Stream Tube");
             let _ = std::fs::create_dir_all(&dir);
-            let name = format!(
-                "{}-{}.png",
-                self.video.as_ref().map(|v| v.id.as_str()).unwrap_or("frame"),
-                self.time as u64
-            );
-            let path = dir.join(name);
-            let _ = m.command(&["screenshot-to-file", &path.to_string_lossy(), "video"]);
-            toast(cx, tf!("Screenshot saved to {0}", path.display()));
+            let name = format!("{}-{}", self.video.as_ref().map(|v| v.id.as_str()).unwrap_or("frame"), self.time as u64);
+            // several shots within one second each keep their own file
+            let path = std::iter::once(format!("{name}.png"))
+                .chain((2..).map(|n| format!("{name}-{n}.png")))
+                .map(|n| dir.join(n))
+                .find(|p| !p.exists())
+                .unwrap_or_else(|| dir.join(format!("{name}.png")));
+            match m.command(&["screenshot-to-file", &path.to_string_lossy(), "video"]) {
+                // also on the clipboard, ready to paste into a chat or a document
+                Ok(_) => cx
+                    .spawn(async move |_, cx| {
+                        let file = path.clone();
+                        let png = cx.background_executor().spawn(async move { finished_png(&file, std::time::Duration::from_secs(5)) }).await;
+                        cx.update(|cx| match png {
+                            Some(png) => {
+                                cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, png)));
+                                toast(cx, tf!("Screenshot saved to {0} and copied", path.display()));
+                            }
+                            None => toast(cx, tf!("Couldn't save the screenshot: {0}", path.display())),
+                        });
+                    })
+                    .detach(),
+                Err(e) => toast(cx, tf!("Couldn't save the screenshot: {0}", e)),
+            }
         }
     }
 
@@ -2505,6 +2749,7 @@ impl Player {
         self.playback_timing = None;
         self.keyboard_feedback = None;
         self.preloaded_until = 0.0;
+        self.opening = None;
         self.set_playback_ready(false, cx);
         self.save_progress(true);
         self.finish_playback_history();
@@ -2592,6 +2837,32 @@ fn average_color(data: &[u8], w: u32, h: u32) -> Option<Rgba> {
     }
     let f = |v: u64| ((v as f32 / n as f32) / 255.0 * 1.25).min(1.0);
     Some(Rgba { r: f(r), g: f(g), b: f(b), a: 1.0 })
+}
+
+/// Shuffles a queue with the playing item moved to the front, so everything else
+/// is still ahead of it. Returns where the playing item is now.
+fn shuffle_from<T>(queue: &mut [T], playing: Option<usize>) -> Option<usize> {
+    use rand::seq::SliceRandom;
+    let playing = playing.filter(|i| *i < queue.len());
+    if let Some(i) = playing {
+        queue.swap(0, i);
+    }
+    queue[usize::from(playing.is_some())..].shuffle(&mut rand::rng());
+    playing.map(|_| 0)
+}
+
+/// The language to remember when a caption track is chosen: the regional one when
+/// Settings offers it (Traditional Chinese isn't Simplified), else its base language.
+fn caption_pref(track: &str) -> String {
+    let code = strip_orig_suffix(track);
+    let known = |c: &str| crate::locale::CAPTION_LANGUAGES.iter().find(|(l, _)| l.eq_ignore_ascii_case(c)).map(|(l, _)| l.to_string());
+    known(code)
+        .or_else(|| match code.to_ascii_lowercase().as_str() {
+            "zh-hant" => known("zh-TW"),
+            "zh-hans" => known("zh-CN"),
+            _ => None,
+        })
+        .unwrap_or_else(|| code.split('-').next().filter(|b| !b.is_empty()).unwrap_or("en").to_string())
 }
 
 fn strip_orig_suffix(code: &str) -> &str {
@@ -2943,14 +3214,103 @@ pub const CAPTION_SIZE_MIN: u32 = 22;
 pub const CAPTION_SIZE_MAX: u32 = 64;
 const CAPTION_SIZE_REFERENCE: u32 = 40;
 
+/// The PNG mpv is writing to `path`, once it is complete: mpv saves screenshots in the background.
+fn finished_png(path: &std::path::Path, wait: std::time::Duration) -> Option<Vec<u8>> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match std::fs::read(path) {
+            Ok(png) if png.ends_with(b"IEND\xaeB`\x82") => return Some(png),
+            _ if std::time::Instant::now() >= until => return None,
+            _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Languages offered for YouTube's caption auto-translate, as (code, native name).
+pub const TRANSLATE_LANGS: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("tr", "Türkçe"),
+    ("de", "Deutsch"),
+    ("fr", "Français"),
+    ("es", "Español"),
+    ("pt", "Português"),
+    ("it", "Italiano"),
+    ("nl", "Nederlands"),
+    ("pl", "Polski"),
+    ("ru", "Русский"),
+    ("uk", "Українська"),
+    ("az", "Azərbaycan"),
+    ("kk", "Қазақ"),
+    ("ar", "العربية"),
+    ("hi", "हिन्दी"),
+    ("id", "Indonesia"),
+    ("vi", "Tiếng Việt"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("zh-Hans", "中文（简体）"),
+    ("zh-Hant", "中文（繁體）"),
+];
+
+/// The translate language matching the app's interface language.
+pub fn interface_translate_lang() -> &'static str {
+    let code = crate::i18n::language().code();
+    let code = match code {
+        "zh-CN" => "zh-Hans",
+        "zh-TW" => "zh-Hant",
+        c => c.split('-').next().unwrap_or(c),
+    };
+    TRANSLATE_LANGS.iter().find(|(c, _)| *c == code).map_or("en", |(c, _)| c)
+}
+
+/// The native name of a translate language, or its code.
+pub fn translate_lang_name(code: &str) -> &str {
+    TRANSLATE_LANGS.iter().find(|(c, _)| *c == code).map_or(code, |(_, n)| n)
+}
+
+/// The caption track YouTube translates into `lang` on request (its timedtext
+/// URLs take `tlang`). None when off, or when the track is already in `lang`.
+fn translated_caption(c: &crate::api::types::CaptionTrack, lang: &str) -> Option<crate::api::types::CaptionTrack> {
+    if lang.is_empty() || strip_orig_suffix(&c.lang).eq_ignore_ascii_case(lang) {
+        return None;
+    }
+    let with = |url: &str| with_tlang(url, lang);
+    Some(crate::api::types::CaptionTrack {
+        url: with(&c.url),
+        json3_url: c.json3_url.as_deref().map(with),
+        srv3_url: c.srv3_url.as_deref().map(with),
+        lang: lang.to_string(),
+        name: format!("{} → {}", c.name, translate_lang_name(lang)),
+        auto: c.auto,
+    })
+}
+
+/// `url` with its `tlang` parameter set to `lang`.
+fn with_tlang(url: &str, lang: &str) -> String {
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut parts: Vec<&str> = query.split('&').filter(|p| !p.is_empty() && !p.starts_with("tlang=")).collect();
+    let tl = format!("tlang={lang}");
+    parts.push(&tl);
+    format!("{base}?{}", parts.join("&"))
+}
+
 pub fn caption_size_at(frac: f32) -> u32 {
-    let span = (CAPTION_SIZE_MAX - CAPTION_SIZE_MIN) as f32;
-    CAPTION_SIZE_MIN + (frac.clamp(0.0, 1.0) * span).round() as u32
+    let frac = frac.clamp(0.0, 1.0);
+    if frac <= 0.5 {
+        let span = (CAPTION_SIZE_REFERENCE - CAPTION_SIZE_MIN) as f32;
+        CAPTION_SIZE_MIN + (frac * 2.0 * span).round() as u32
+    } else {
+        let span = (CAPTION_SIZE_MAX - CAPTION_SIZE_REFERENCE) as f32;
+        CAPTION_SIZE_REFERENCE + ((frac - 0.5) * 2.0 * span).round() as u32
+    }
 }
 
 pub fn caption_size_frac(size: u32) -> f32 {
     let size = size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX);
-    (size - CAPTION_SIZE_MIN) as f32 / (CAPTION_SIZE_MAX - CAPTION_SIZE_MIN) as f32
+    if size <= CAPTION_SIZE_REFERENCE {
+        (size - CAPTION_SIZE_MIN) as f32 / (2.0 * (CAPTION_SIZE_REFERENCE - CAPTION_SIZE_MIN) as f32)
+    } else {
+        0.5 + (size - CAPTION_SIZE_REFERENCE) as f32 / (2.0 * (CAPTION_SIZE_MAX - CAPTION_SIZE_REFERENCE) as f32)
+    }
 }
 
 pub fn caption_size_percent(size: u32) -> u32 {
@@ -3115,19 +3475,54 @@ mod ab_repeat_tests {
     }
 }
 
+fn history_wait(elapsed: Duration) -> Duration {
+    Duration::from_millis(1200).saturating_sub(elapsed)
+}
+
+#[::core::prelude::v1::test]
+fn stream_lookup_counts_towards_the_history_wait() {
+    assert_eq!(history_wait(Duration::ZERO), Duration::from_millis(1200));
+    assert_eq!(history_wait(Duration::from_millis(900)), Duration::from_millis(300));
+    assert_eq!(history_wait(Duration::from_secs(2)), Duration::ZERO);
+}
+
 fn rotation_for_video(current_id: Option<&str>, next_id: &str, rotation: u16) -> u16 {
     if current_id == Some(next_id) { rotation } else { 0 }
 }
 
+/// mpv `vf` chain for per-video rotation.
+///
+/// Stream Tube renders through libmpv's software render API (`"sw"`), whose
+/// `libswscale` path does not apply VO-level `video-rotate`. Rotating in `vf`
+/// transforms the decoded frame before rendering, updates `dwidth`/`dheight`
+/// for aspect layout, and keeps subtitles upright.
+fn rotation_filter(degrees: u16) -> &'static str {
+    match degrees % 360 {
+        90 => "transpose=1",
+        180 => "hflip,vflip",
+        270 => "transpose=2",
+        _ => "",
+    }
+}
+
 #[cfg(test)]
 mod rotation_tests {
-    use super::rotation_for_video;
+    use super::{rotation_filter, rotation_for_video};
 
     #[test]
     fn rotation_belongs_to_the_current_video() {
         assert_eq!(rotation_for_video(Some("a"), "a", 270), 270);
         assert_eq!(rotation_for_video(Some("a"), "b", 270), 0);
         assert_eq!(rotation_for_video(None, "b", 270), 0);
+    }
+
+    #[test]
+    fn rotation_maps_to_mpv_video_filters() {
+        assert_eq!(rotation_filter(0), "");
+        assert_eq!(rotation_filter(90), "transpose=1");
+        assert_eq!(rotation_filter(180), "hflip,vflip");
+        assert_eq!(rotation_filter(270), "transpose=2");
+        assert_eq!(rotation_filter(360), "");
     }
 }
 
@@ -3477,5 +3872,66 @@ mod caption_align_tests {
         assert_eq!(Settings::default().caption_align, "center");
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(old.caption_align, "center");
+    }
+}
+
+#[cfg(test)]
+mod queue_and_caption_tests {
+    use super::{caption_pref, shuffle_from};
+
+    #[test]
+    fn shuffling_leaves_every_other_video_ahead_of_the_playing_one() {
+        for playing in 0..6 {
+            let mut q: Vec<u32> = (0..6).collect();
+            assert_eq!(shuffle_from(&mut q, Some(playing)), Some(0));
+            assert_eq!(q[0] as usize, playing);
+            q.sort();
+            assert_eq!(q, (0..6).collect::<Vec<_>>());
+        }
+        assert_eq!(shuffle_from(&mut Vec::<u32>::new(), Some(3)), None);
+        assert_eq!(shuffle_from(&mut [1, 2], None), None);
+    }
+
+    #[test]
+    fn a_chosen_caption_track_keeps_its_region() {
+        assert_eq!(caption_pref("zh-TW"), "zh-TW");
+        assert_eq!(caption_pref("zh-Hant"), "zh-TW");
+        assert_eq!(caption_pref("pt-pt"), "pt-PT");
+        assert_eq!(caption_pref("en-orig"), "en");
+        assert_eq!(caption_pref("en-nP7-2PuUl7o"), "en");
+        assert_eq!(caption_pref("pt-BR"), "pt");
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::finished_png;
+    use std::time::Duration;
+
+    #[test]
+    fn a_screenshot_is_read_only_once_it_is_complete() {
+        let path = std::env::temp_dir().join(format!("streamtube-shot-{}.png", std::process::id()));
+        std::fs::write(&path, b"\x89PNG half").unwrap();
+        assert_eq!(finished_png(&path, Duration::from_millis(60)), None);
+        let writer = path.clone();
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            std::fs::write(writer, b"\x89PNG whole IEND\xaeB`\x82").unwrap();
+        });
+        assert!(finished_png(&path, Duration::from_secs(5)).is_some());
+        done.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod caption_translate_tests {
+    use super::with_tlang;
+
+    #[test]
+    fn tlang_is_added_or_replaced() {
+        assert_eq!(with_tlang("https://x/api/timedtext?v=a&lang=en&fmt=vtt", "tr"), "https://x/api/timedtext?v=a&lang=en&fmt=vtt&tlang=tr");
+        assert_eq!(with_tlang("https://x/api/timedtext?v=a&tlang=de&fmt=vtt", "tr"), "https://x/api/timedtext?v=a&fmt=vtt&tlang=tr");
+        assert_eq!(with_tlang("https://x/api/timedtext", "tr"), "https://x/api/timedtext?tlang=tr");
     }
 }

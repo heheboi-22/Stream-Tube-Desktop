@@ -50,13 +50,18 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.streamtube.app.ui.FocusSurface
 import com.streamtube.app.ui.theme.StreamTubeTheme
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
@@ -110,7 +115,7 @@ fun Chip(label: String, selected: Boolean, leading: ImageVector? = null, onClick
     val extra = StreamTubeTheme.extra
     val bg by androidx.compose.animation.animateColorAsState(if (selected) extra.chipSelected else extra.chip, tween(180), label = "chipBg")
     val fg by androidx.compose.animation.animateColorAsState(if (selected) extra.onChipSelected else MaterialTheme.colorScheme.onSurface, tween(180), label = "chipFg")
-    Surface(onClick = onClick, shape = RoundedCornerShape(8.dp), color = bg, contentColor = fg) {
+    Surface(shape = RoundedCornerShape(8.dp), color = bg, contentColor = fg, modifier = Modifier.pressable(onClick = onClick, sink = 0.93f, corner = 8.dp, highlight = false)) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
             if (leading != null) {
                 Icon(leading, null, Modifier.size(18.dp))
@@ -173,7 +178,7 @@ fun SectionHeader(title: String, modifier: Modifier = Modifier, action: String? 
     ) {
         Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
         if (action != null && onAction != null) {
-            Surface(onClick = onAction, shape = RoundedCornerShape(18.dp), color = Color.Transparent, border = androidx.compose.foundation.BorderStroke(1.dp, StreamTubeTheme.extra.divider)) {
+            FocusSurface(onClick = onAction, shape = RoundedCornerShape(18.dp), color = Color.Transparent, border = androidx.compose.foundation.BorderStroke(1.dp, StreamTubeTheme.extra.divider)) {
                 Text(action, style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
             }
         }
@@ -208,6 +213,25 @@ fun LazyGridState.OnNearEnd(buffer: Int = 6, onLoadMore: () -> Unit) {
 }
 
 /**
+ * Keeps a drag that scrolled the list back to its top from carrying on into a pull to refresh.
+ * Only a pull that starts at the top refreshes.
+ */
+internal class PullFromTopOnly : NestedScrollConnection {
+    private var scrolledList = false
+
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        if (source != NestedScrollSource.UserInput) return Offset.Zero
+        if (consumed.y > 0f) scrolledList = true
+        return if (scrolledList && available.y > 0f) Offset(0f, available.y) else Offset.Zero
+    }
+
+    override suspend fun onPreFling(available: Velocity): Velocity {
+        scrolledList = false
+        return Velocity.Zero
+    }
+}
+
+/**
  * Pull to refresh whose spinner shows below the screen's top bar (which overlays the list), and
  * stays while the refresh runs, like YouTube's.
  */
@@ -224,13 +248,21 @@ fun RefreshBox(
     androidx.compose.material3.pulltorefresh.PullToRefreshBox(
         isRefreshing = refreshing, onRefresh = onRefresh, modifier = modifier, state = state,
         indicator = {
-            androidx.compose.material3.pulltorefresh.PullToRefreshDefaults.Indicator(
+            androidx.compose.material3.pulltorefresh.PullToRefreshDefaults.IndicatorBox(
                 state = state, isRefreshing = refreshing,
                 modifier = Modifier.align(androidx.compose.ui.Alignment.TopCenter).padding(top = topInset),
                 containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerHigh,
-                color = androidx.compose.material3.MaterialTheme.colorScheme.primary,
-            )
+            ) {
+                val color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                // The arc grows with the pull, then goes on turning while the page refreshes.
+                if (refreshing) Spinner(Modifier.size(22.dp), color)
+                else androidx.compose.foundation.Canvas(Modifier.size(22.dp)) {
+                    val pull = state.distanceFraction.coerceIn(0f, 1f)
+                    arc(color.copy(alpha = color.alpha * pull), -90f + pull * 90f, pull * 288f, 2.5.dp)
+                }
+            }
         },
-        content = content,
-    )
+    ) {
+        Box(Modifier.nestedScroll(remember { PullFromTopOnly() }), content = content)
+    }
 }

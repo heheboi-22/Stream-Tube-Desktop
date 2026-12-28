@@ -285,7 +285,24 @@ fn relative_secs(s: &str) -> Option<i64> {
     if COUNTS.iter().any(|c| lower.contains(c)) {
         return None;
     }
-    let start = lower.find(|c: char| c.is_ascii_digit())?;
+    let Some(start) = lower.find(|c: char| c.is_ascii_digit()) else {
+        let seconds = match s.trim().strip_prefix("قبل ")? {
+            "دقيقة" | "دقيقة واحدة" => MIN,
+            "دقيقتين" => 2 * MIN,
+            "ساعة" | "ساعة واحدة" => HOUR,
+            "ساعتين" => 2 * HOUR,
+            "يوم" | "يوم واحد" => DAY,
+            "يومين" => 2 * DAY,
+            "أسبوع" | "أسبوع واحد" => 7 * DAY,
+            "أسبوعين" => 14 * DAY,
+            "شهر" | "شهر واحد" => 30 * DAY,
+            "شهرين" => 60 * DAY,
+            "سنة" | "سنة واحدة" => 365 * DAY,
+            "سنتين" => 730 * DAY,
+            _ => return None,
+        };
+        return Some(seconds);
+    };
     let rest = &lower[start..];
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     let n: i64 = digits.parse().ok()?;
@@ -327,9 +344,9 @@ fn relative_secs(s: &str) -> Option<i64> {
     // hours, not Russian "год" years). The generic one-letter prefixes come last.
     const UNITS: &[(&[&str], i64)] = &[
         (&["minggu"], 7 * DAY),
-        (&["hari", "ngày", "gün", "päiv", "nap", "døgn", "zi", "ден", "дн", "dzie", "ημέρ", "يوم", "أيام", "दिन", "วัน", "日", "天", "일"], DAY),
+        (&["hari", "ngày", "gün", "päiv", "nap", "døgn", "zi", "ден", "дн", "д", "dzie", "ημέρ", "يوم", "أيام", "दिन", "วัน", "日", "天", "일"], DAY),
         (
-            &["jam", "giờ", "saat", "tunt", "tim", "hod", "ór", "час", "годин", "ώρ", "ساع", "घंट", "ชั", "時間", "小时", "小時", "시간"],
+            &["jam", "giờ", "saat", "tunt", "tim", "hod", "ór", "час", "ч", "годин", "ώρ", "ساع", "घंट", "ชั", "時間", "小时", "小時", "시간"],
             HOUR,
         ),
         (
@@ -343,24 +360,31 @@ fn relative_secs(s: &str) -> Option<i64> {
         (
             &[
                 "sem", "settiman", "woche", "week", "wk", "w", "tydz", "tyg", "veck", "uge", "uke", "viik", "hafta", "tuần", "hét", "týd", "săpt",
-                "недел", "тиж", "εβδ", "أسبوع", "أسابيع", "सप्ताह", "हफ", "สัปดา", "週", "周", "주",
+                "недел", "нед", "тиж", "εβδ", "أسبوع", "أسابيع", "सप्ताह", "हफ", "สัปดา", "週", "周", "주",
             ],
             7 * DAY,
         ),
         (&["sec", "seg", "sek", "seconde", "secondo", "detik", "san", "giây", "másod", "сек", "δευτ", "ثان", "ثوان", "सेकंड", "วินาที", "秒", "초", "s"], 1),
         (&["h", "heure", "stund", "ora", "ore", "uur", "godz"], HOUR),
-        (&["d", "jour", "j", "tag", "giorn", "dag", "dzie"], DAY),
+        // Year stems precede day stems: "jahr"/"jaar" must not hit the day "j".
         (
             &[
-                "y", "an", "añ", "jahr", "jaar", "ann", "rok", "lat", "år", "vuo", "év", "yıl", "tahun", "năm", "let", "год", "лет", "рік", "рок", "έτ",
+                "y", "an", "añ", "jahr", "jaar", "jaren", "ann", "rok", "lat", "år", "vuo", "év", "yıl", "tahun", "năm", "let", "год", "г", "лет", "л", "рік", "рок", "έτ",
                 "سن", "वर", "साल", "ปี", "年", "년", "a",
             ],
             365 * DAY,
         ),
+        (&["d", "jour", "j", "tag", "giorn", "dag", "dzie"], DAY),
     ];
     for (prefixes, secs) in UNITS {
-        // "s" and "a" only as the whole unit ("5s", "il y a 16 a"), as before
-        if prefixes.iter().any(|x| if *x == "s" || *x == "a" { u == *x } else { u.starts_with(x) }) {
+        // "s", "a" and single-letter Cyrillic units only as the whole unit ("5s", "il y a 16 a", "1 г."), as before
+        if prefixes.iter().any(|x| {
+            if matches!(*x, "s" | "a" | "г" | "д" | "л" | "ч") {
+                u == *x
+            } else {
+                u.starts_with(x)
+            }
+        }) {
             return Some(n * secs);
         }
     }
@@ -370,6 +394,14 @@ fn relative_secs(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod relative_time_tests {
     use super::relative_secs;
+
+    #[test]
+    fn arabic_dates_without_digits() {
+        assert_eq!(relative_secs("قبل يوم واحد"), Some(86400));
+        assert_eq!(relative_secs("قبل يومين"), Some(2 * 86400));
+        assert_eq!(relative_secs("يومين"), None);
+    }
+
     #[test]
     fn languages() {
         let day = 86400;
@@ -384,6 +416,7 @@ mod relative_time_tests {
             ("il y a 1 mois", 30 * day),
             ("il y a 4 ans", 4 * 365 * day),
             ("vor 3 Tagen", 3 * day),
+            ("vor 3 Jahren", 3 * 365 * day),
             ("vor 5 Stunden", 5 * 3600),
             ("hace 2 días", 2 * day),
             ("hace 1 año", 365 * day),
@@ -391,6 +424,8 @@ mod relative_time_tests {
             ("3 giorni fa", 3 * day),
             ("2 ore fa", 7200),
             ("1 uur geleden", 3600),
+            ("3 jaar geleden", 3 * 365 * day),
+            ("3 jaren geleden", 3 * 365 * day),
             ("il y a 1 m.", 30 * day),
             ("il y a 16 a", 16 * 365 * day),
             ("il y a 2\u{a0}j", 2 * day),
@@ -407,6 +442,13 @@ mod relative_time_tests {
             ("11 дней назад", 11 * day),
             ("2 года назад", 2 * 365 * day),
             ("6 лет назад", 6 * 365 * day),
+            ("1 г. назад", 365 * day),
+            ("5 л. назад", 5 * 365 * day),
+            ("2 нед. назад", 14 * day),
+            ("2 мес. назад", 60 * day),
+            ("2 дн. назад", 2 * day),
+            ("3 ч назад", 3 * 3600),
+            ("57 мин. назад", 57 * 60),
             ("20 годин тому", 20 * 3600),
             ("4 дні тому", 4 * day),
             ("1 рік тому", 365 * day),

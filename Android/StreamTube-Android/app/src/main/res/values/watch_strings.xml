@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="watch_more">…more</string>
+    <string name="watch_share">Share</string>
+    <string name="watch_download">Download</string>
+    <string name="watch_save">Save</string>
+    <string name="watch_saved">Saved</string>
+    <string name="watch_watch_later">Watch later</string>
+    <string name="watch_saved_to_watch_later">Saved to Watch later</string>
+    <string name="watch_removed_from_watch_later">Removed from Watch later</string>
+    <string name="watch_audio_only">Audio only</string>
+    <string name="watch_audio_only_on">Audio only: on</string>
+    <string name="watch_queue">Queue %1$d/%2$d</string>
+    <string name="watch_chapters">Chapters</string>
+    <string name="watch_view_all">View all</string>
+    <string name="watch_comments">Comments</string>
+    <string name="watch_comments_disabled">Comments are turned off.</string>
+    <string name="watch_no_comments">No comments yet</string>
+    <string name="watch_like">Like</string>
+    <string name="watch_remove_like">Remove like</string>
+    <string name="watch_dislike">Dislike</string>
+    <string name="watch_remove_dislike">Remove dislike</string>
+    <string name="watch_description">Description</string>
+    <string name="watch_queue_title">Queue</string>
+    <string name="watch_category">Category: %1$s</string>
+    <string name="watch_license">License: %1$s</string>
+    <string name="watch_close">Close</string>
+    <string name="watch_live_chat">Live chat</string>
+    <string name="watch_more_videos">More videos</string>
+</resources>

@@ -7,4 +7,23 @@
         <item name="android:windowSplashScreenBackground">@color/window_background</item>
         <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
     </style>
+    <!-- the launch screen shows the accent colour's icon (AppIcon) -->
+    <style name="Theme.StreamTube.Red">
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_red</item>
+    </style>
+    <style name="Theme.StreamTube.Purple">
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_purple</item>
+    </style>
+    <style name="Theme.StreamTube.Blue">
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_blue</item>
+    </style>
+    <style name="Theme.StreamTube.Teal">
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_teal</item>
+    </style>
+    <style name="Theme.StreamTube.Green">
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_green</item>
+    </style>
+    <style name="Theme.StreamTube.Amber">
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_amber</item>
+    </style>
 </resources>

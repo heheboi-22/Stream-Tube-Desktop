@@ -27,16 +27,23 @@ fn playback_error_message(error: &str) -> String {
     if error == "No playable stream found" {
         return crate::i18n::t("No playable stream found").into();
     }
-    let lower = error.to_ascii_lowercase();
-    if lower.contains("sign in to confirm") && (lower.contains("not a bot") || lower.contains("your age")) {
-        let msg = if crate::incognito::active() {
-            "YouTube blocked anonymous playback for this video. Turn off Incognito to play it with your account."
-        } else if crate::api::web::connected() {
-            "YouTube requested verification before providing a video stream."
+    if crate::api::streams::verification_requested(error) {
+        if crate::incognito::active() {
+            return crate::i18n::t("YouTube blocked anonymous playback for this video. Turn off Incognito to play it with your account.").into();
+        }
+        if crate::api::web::connected() {
+            return crate::i18n::t("YouTube requested verification before providing a video stream.").into();
+        }
+        let tried = crate::api::streams::attempted_clients(error);
+        return if tried.is_empty() {
+            crate::i18n::t("YouTube blocked anonymous playback for this video. Try another network or VPN server, change Playback client in Settings, install or update yt-dlp, or connect “YouTube watch history” to play it with your account.").into()
         } else {
-            "YouTube blocked anonymous playback for this video. Connect “YouTube watch history” in Settings to play it with your account, or try another network."
+            tf!(
+                "YouTube blocked anonymous playback for this video after trying {0}. Try another network or VPN server, change Playback client in Settings, install or update yt-dlp, or connect “YouTube watch history” to play it with your account.",
+                tried.join(", ")
+            )
+            .into()
         };
-        return crate::i18n::t(msg).into();
     }
     crate::ui::friendly_error(error)
 }
@@ -88,7 +95,20 @@ mod playback_error_tests {
     fn explains_youtube_bot_check_errors() {
         let message = playback_error_message("visionOS: Sign in to confirm you’re not a bot");
         assert!(message.contains("anonymous playback"));
-        assert!(message.contains("try another network."));
+        assert!(message.contains("after trying visionOS"));
+        assert!(message.contains("another network or VPN server"));
+        assert!(message.contains("Playback client"));
+        assert!(message.contains("yt-dlp"));
+        assert!(message.contains("YouTube watch history"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn lists_every_client_tried_for_a_localized_verification_error() {
+        let error = "visionOS: Войдите в аккаунт, чтобы подтвердить, что вы не бот (LOGIN_REQUIRED)\n\
+                     iOS: Войдите в аккаунт, чтобы подтвердить, что вы не бот (LOGIN_REQUIRED)\n\
+                     yt-dlp: ERROR: [youtube] Войдите в аккаунт, чтобы подтвердить, что вы не бот";
+        let message = playback_error_message(error);
+        assert!(message.contains("after trying visionOS, iOS, yt-dlp"), "{message}");
     }
 
     #[::core::prelude::v1::test]
@@ -96,6 +116,13 @@ mod playback_error_tests {
         let _guard = crate::incognito::TestGuard::enable();
         let message = playback_error_message("visionOS: Sign in to confirm you’re not a bot");
         assert!(message.contains("Turn off Incognito"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn keeps_the_fallback_when_the_error_has_no_client_labels() {
+        let message = playback_error_message("Sign in to confirm you’re not a bot");
+        assert!(message.contains("anonymous playback"));
+        assert!(!message.contains("after trying"));
     }
 
     #[::core::prelude::v1::test]
@@ -329,6 +356,10 @@ enum Menu {
     Captions,
     Audio,
     Equalizer,
+    /// brightness and tint (the Picture button on the bar)
+    Picture,
+    /// Picture > Preset effects
+    PicturePresets,
     Aspect,
     Rotation,
     AudioOnly,
@@ -338,6 +369,8 @@ enum Menu {
     CaptionOptions,
     CaptionPick(CapField),
     CaptionSize,
+    /// Subtitles/CC > Auto-translate: the language YouTube translates captions into
+    CaptionTranslate,
 }
 
 /// One caption look setting, picked from Subtitles/CC > Options (saved with the settings).
@@ -608,7 +641,10 @@ impl Render for PlayerView {
         let video = pl.video.clone();
         let mpv = pl.mpv();
         let vsize = pl.video_size;
-        let show = self.controls_visible(paused) || mini && self.hovering;
+        // a mini player that went away from under the pointer never hears it leave,
+        // so ask where the pointer is too
+        let pointed = self.hovering && self.root_bounds.get().contains(&window.mouse_position());
+        let show = self.controls_visible(paused) || mini && pointed;
         // like youtube.com, captions move up over the controls while they show
         // and back down when they hide
         let caption_margin = {
@@ -640,6 +676,8 @@ impl Render for PlayerView {
         let picture = frame.clone().filter(|_| !audio_only && short_cover.is_none());
         #[cfg(target_os = "linux")]
         let gpu_picture = gpu_frame.filter(|_| !audio_only && short_cover.is_none());
+        // the Picture panel's look: layers over the picture, not a video filter
+        let picture_layers = crate::player::controller::picture_layers(&settings);
         let captions = pl.caption.is_some() && !audio_only;
 
         // ── video surface ──
@@ -707,6 +745,9 @@ impl Render for PlayerView {
                                 bounds
                             };
                             window.paint_dma_buf_surface(clip, image, corners, g);
+                            for color in picture_layers {
+                                window.paint_quad(fill(clip, color).corner_radii(corners));
+                            }
                         } else if let Some(f) = picture {
                             let dims = f.size(0);
                             let fsize = (i32::from(dims.width) as f32, i32::from(dims.height) as f32);
@@ -722,6 +763,9 @@ impl Render for PlayerView {
                                 bounds
                             };
                             let _ = window.paint_image(clip, image, corners, f, 0, false);
+                            for color in picture_layers {
+                                window.paint_quad(fill(clip, color).corner_radii(corners));
+                            }
                         }
                         #[cfg(not(target_os = "linux"))]
                         if let Some(f) = picture {
@@ -762,6 +806,9 @@ impl Render for PlayerView {
                             };
                             let clip = snap(clip.intersect(&picture_area));
                             let _ = window.paint_image(clip, image, corners, f, 0, false);
+                            for color in picture_layers {
+                                window.paint_quad(fill(clip, color).corner_radii(corners));
+                            }
                         }
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
@@ -1208,21 +1255,46 @@ impl Render for PlayerView {
         if show {
             if !self.mini && !self.pip && store::settings_snapshot().show_player_title {
                 if let Some(v) = &self.player.read(cx).video {
+                    // youtube.com's top bar: a shade fading down from the top edge,
+                    // the title and the channel under it
+                    let big = ui.fullscreen || ui.windowed;
                     root = root.child(
                         div()
                             .absolute()
-                            .top_3()
-                            .left_3()
-                            .max_w(relative(0.65))
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(hsla(0., 0., 0., 0.55))
-                            .text_color(white())
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(v.title.clone()),
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .when(!ui.fullscreen && !ui.windowed && !store::settings_snapshot().theater_mode, |d| d.rounded_t_xl())
+                            .px(if big { px(24.) } else { px(16.) })
+                            .pt(if big { px(18.) } else { px(12.) })
+                            .pb(px(36.))
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(hsla(0., 0., 0., 0.6), 0.),
+                                linear_color_stop(hsla(0., 0., 0., 0.), 1.),
+                            ))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .max_w(relative(0.8))
+                                    .text_color(white())
+                                    .text_size(if big { px(22.) } else { px(17.) })
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(v.title.clone()),
+                            )
+                            .when(!v.channel_name.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .max_w(relative(0.8))
+                                        .text_color(hsla(0., 0., 1., 0.8))
+                                        .text_size(if big { px(15.) } else { px(13.) })
+                                        .truncate()
+                                        .child(v.channel_name.clone()),
+                                )
+                            }),
                     );
                 }
             }
@@ -1489,7 +1561,7 @@ const LIVE_EDGE_SLACK: f64 = 20.0;
 
 /// The video's right-click menu: youtube.com's items in youtube.com's order,
 /// then the app's own actions below a divider.
-fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui::app::MenuItem> {
+pub(crate) fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui::app::MenuItem> {
     use crate::ui::app::MenuItem;
     let pl = player.read(cx);
     let ui = *cx.global::<UiState>();
@@ -1525,7 +1597,8 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
                     cx.notify()
                 })
             })
-            .checked(looping),
+            .checked(looping)
+            .quick(),
         );
         // A-B repeat: mark the start and end of the section to loop
         let label_a = match ab_a {
@@ -1533,16 +1606,16 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
             None => translate("Mark A (start)").to_string(),
         };
         let p_a = player.clone();
-        items.push(MenuItem::new("flag", label_a, move |_, cx| p_a.update(cx, |p, cx| p.ab_mark_a(cx))));
+        items.push(MenuItem::new("flag", label_a, move |_, cx| p_a.update(cx, |p, cx| p.ab_mark_a(cx))).more());
         let label_b = match ab_b {
             Some(b) => tf!("Mark B ({0})", crate::api::json::format_duration(b as u64)),
             None => translate("Mark B (end)").to_string(),
         };
         let p_b = player.clone();
-        items.push(MenuItem::new("flag", label_b, move |_, cx| p_b.update(cx, |p, cx| p.ab_mark_b(cx))));
+        items.push(MenuItem::new("flag", label_b, move |_, cx| p_b.update(cx, |p, cx| p.ab_mark_b(cx))).more());
         if ab_a.is_some() || ab_b.is_some() {
             let p_clear = player.clone();
-            items.push(MenuItem::new("x", translate("Clear A-B repeat"), move |_, cx| p_clear.update(cx, |p, cx| p.ab_clear(cx))));
+            items.push(MenuItem::new("x", translate("Clear A-B repeat"), move |_, cx| p_clear.update(cx, |p, cx| p.ab_clear(cx))).more());
         }
     }
     // the control bar's Miniplayer button
@@ -1554,7 +1627,7 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
             } else {
                 crate::ui::app::go_back_keep_playing(window, cx);
             }
-        }));
+        }).quick());
     }
     if !id.is_empty() {
         let id1 = id.clone();
@@ -1576,11 +1649,11 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
                 ),
                 cx,
             );
-        }));
+        }).more().divider(true));
     }
-    items.push(MenuItem::new("bug", translate("Copy debug info"), move |_, cx| {
+    let debug_item = MenuItem::new("bug", translate("Copy debug info"), move |_, cx| {
         crate::ui::copy_text_to_clipboard(debug.clone(), cx);
-    }));
+    }).more();
     {
         // fetch the streams again and carry on from the same moment
         let player = player.clone();
@@ -1593,8 +1666,9 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
                     crate::ui::toast(cx, translate("Reloading the video"));
                 }
             })
-        }));
+        }).more().divider(true));
     }
+    items.push(debug_item);
     {
         let player = player.clone();
         items.push(MenuItem::new("info", translate("Stats for nerds"), move |_, cx| {
@@ -1604,16 +1678,14 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
             })
         }).checked(stats));
     }
-    // the app's own actions
-    let first_extra = items.len();
     {
         let player = player.clone();
-        items.push(MenuItem::new("camera", translate("Screenshot"), move |_, cx| player.update(cx, |p, cx| p.screenshot(cx))));
+        items.push(MenuItem::new("camera", translate("Screenshot"), move |_, cx| player.update(cx, |p, cx| p.screenshot(cx))).quick());
     }
     if !title.is_empty() {
         items.push(MenuItem::new("copy", translate("Copy title"), move |_, cx| {
             crate::ui::copy_text_to_clipboard(title.clone(), cx);
-        }));
+        }).more());
     }
     let music = crate::ui::music::on(cx);
     items.push(
@@ -1623,12 +1695,13 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
             }
             crate::ui::music::set(!music, cx);
         })
-        .checked(music),
+        .checked(music)
+        .quick(),
     );
     if !pip {
         items.push(MenuItem::new(if fill { "shrink" } else { "expand" }, translate(if fill { "Exit full window" } else { "Fill the window" }), |window, cx| {
             crate::ui::app::toggle_windowed_fullscreen(window, cx);
-        }));
+        }).checked(fill).quick());
     }
     {
         let player = player.clone();
@@ -1657,11 +1730,33 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
                     p.frame_step(forward);
                     cx.notify();
                 });
-            }));
+            }).more().divider(!forward));
         }
     }
-    if let Some(first) = items.get_mut(first_extra) {
-        first.divider = true;
+    // The everyday rows come first in the list, in this order.
+    let order = |it: &MenuItem| match it.icon {
+        "link" => 0,
+        "info" => 2,
+        "external-link" => 3,
+        _ => 1,
+    };
+    // The More page in groups: A-B repeat, frame by frame, copying, then troubleshooting.
+    let group = |it: &MenuItem| match it.icon {
+        "flag" | "x" => 0,
+        "chevron-left" | "chevron-right" => 1,
+        "code" | "copy" | "bug" => 2,
+        _ => 3,
+    };
+    items.sort_by_key(|it| match it.place {
+        crate::ui::app::MenuPlace::List => order(it),
+        crate::ui::app::MenuPlace::More => group(it),
+        crate::ui::app::MenuPlace::Quick => 0,
+    });
+    let mut last = None;
+    for it in items.iter_mut().filter(|it| it.place == crate::ui::app::MenuPlace::More) {
+        let g = group(it);
+        it.divider = last.is_some_and(|l| l != g);
+        last = Some(g);
     }
     items
 }
@@ -1931,7 +2026,7 @@ impl PlayerView {
                                             if let Some(i) = p.queue_pos.filter(|i| *i > 0) {
                                                 p.play_queue_index(i - 1, cx);
                                             } else {
-                                                p.seek_to(0.0);
+                                                p.seek_to_start();
                                             }
                                         })
                                     }),
@@ -1982,7 +2077,10 @@ impl PlayerView {
                                 .child(icon("x").size_5().text_color(white()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.player.update(cx, |p, cx| p.stop(cx));
+                                    // on the watch page it only closes; the video plays on
+                                    if !crate::ui::slot::dismiss_scroll_mini(cx) {
+                                        this.player.update(cx, |p, cx| p.stop(cx));
+                                    }
                                 })),
                         ),
                     )
@@ -2015,6 +2113,10 @@ impl PlayerView {
         let chapters = pl.chapters.clone();
         let cache = pl.buffered_ranges();
         let caption_on = pl.caption.is_some();
+        let pl_speed = pl.speed;
+        let pl_audio_only = pl.audio_only;
+        let bar_speed_button = store::settings_snapshot().speed_button;
+        let bar_picture_button = store::settings_snapshot().picture_button;
         let has_captions = pl.streams.as_ref().map(|s| !s.captions.is_empty()).unwrap_or(false);
         let storyboard = pl.storyboard.clone();
         let st = store::settings_snapshot();
@@ -2262,21 +2364,26 @@ impl PlayerView {
                 .id("c-live")
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .px_1()
+                .gap_2()
+                .px_2()
+                .py_1()
                 .rounded_md()
-                .when(behind_live, |d| d.cursor_pointer().hover(|s| s.bg(hsla(0., 0., 1., 0.15))))
-                .child(div().size_2().rounded_full().bg(if behind_live { hsla(0., 0., 0.75, 1.) } else { rgb(0xff0000).into() }))
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(|s| s.bg(hsla(0., 0., 1., 0.18)))
+                .child(div().size(px(10.)).rounded_full().bg(if behind_live { hsla(0., 0., 0.75, 1.) } else { rgb(0xff0000).into() }))
                 .child(translate("LIVE").to_string())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if behind_live {
-                        this.player.update(cx, |p, cx| {
-                            let end = p.duration;
+                    // to the live edge, the newest second of the broadcast
+                    this.player.update(cx, |p, cx| {
+                        let end = p.duration;
+                        if end > 0.0 && end - p.time > 2.0 {
                             p.seek_to(end);
-                            cx.notify();
-                        });
-                    }
+                        }
+                        cx.notify();
+                    });
                 }))
                 .into_any_element()
         } else {
@@ -2484,21 +2591,65 @@ impl PlayerView {
                 d.child(
                     div().id("c-cc-none").flex().flex_none().items_center().justify_center().size(if compact { px(32.) } else { px(40.) })
                         .tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Subtitles/closed captions unavailable")).build(window, cx))
-                        .child(icon("captions-off").size(if compact { px(20.) } else { px(24.) }).text_color(hsla(0., 0., 1., 0.4))),
+                        .child(icon("cc-outline").size(if compact { px(20.) } else { px(24.) }).text_color(hsla(0., 0., 1., 0.4))),
                 )
             })
             .when(has_captions, |d| {
                 d.child(
-                    ctl_btn("c-cc", if caption_on { "captions" } else { "captions-off" }).tooltip(control_tip("Subtitles/CC", "c")).on_click(cx.listener(|this, _, _, cx| {
-                        let caption = this.player.read(cx).caption;
-                        if caption.is_some() {
-                            this.player.update(cx, |p, cx| p.set_caption(None, cx));
-                        } else {
-                            this.menu = Some(Menu::Captions);
-                            cx.notify();
-                        }
+                    // like youtube.com: the button only turns captions on and off (the
+                    // track and the look are picked in Settings > Subtitles/CC)
+                    ctl_btn("c-cc", if caption_on { "cc-fill" } else { "cc-outline" }).tooltip(control_tip("Subtitles/CC", "c")).on_click(cx.listener(|this, _, _, cx| {
+                        this.player.update(cx, |p, cx| p.toggle_captions(cx));
                     })),
                 )
+            })
+            .when(!narrow && bar_speed_button, |d| {
+                // like TubeHaus: the speed as a button; the wheel changes it by 0.1x, a click resets it
+                let speed = pl_speed;
+                d.child(
+                    div()
+                        .id("c-speed")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .h(if compact { px(32.) } else { px(40.) })
+                        .min_w(if compact { px(40.) } else { px(48.) })
+                        .px_2()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
+                        .text_color(white())
+                        .text_size(if compact { px(13.) } else { px(14.) })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{}x", chip_label(speed).trim_end_matches(".0")))
+                        .tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Playback speed: scroll to change, click for normal")).build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.player.update(cx, |p, cx| {
+                                p.set_speed(1.0);
+                                p.show_keyboard_feedback(KeyboardFeedback::Speed(p.speed), cx);
+                            });
+                            this.poke(cx);
+                        }))
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                            cx.stop_propagation();
+                            let Some(dir) = crate::ui::music::wheel_notch(ev) else { return };
+                            this.player.update(cx, |p, cx| {
+                                let next = ((p.speed + dir * 0.1) * 10.0).round() / 10.0;
+                                p.set_speed(next.clamp(0.1, 4.0));
+                                p.show_keyboard_feedback(KeyboardFeedback::Speed(p.speed), cx);
+                            });
+                            this.poke(cx);
+                        })),
+                )
+            })
+            .when(!narrow && !pl_audio_only && bar_picture_button, |d| {
+                d.child(ctl_btn("c-picture", "contrast").when(self.menu.is_none(), |b| b.tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Picture")).build(window, cx))).on_click(cx.listener(|this, _, _, cx| {
+                    let just_closed = this.menu_closed_at.elapsed() < std::time::Duration::from_millis(400);
+                    let open = matches!(this.menu, Some(Menu::Picture | Menu::PicturePresets));
+                    this.menu = if open || just_closed { None } else { Some(Menu::Picture) };
+                    cx.notify();
+                })))
             })
             .child(ctl_btn("c-settings", "settings").when(self.menu.is_none(), |b| b.tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Settings")).build(window, cx))).on_click(cx.listener(|this, _, _, cx| {
                 // a mouse-down here already closed an open menu (outside click); don't reopen it
@@ -2952,6 +3103,14 @@ impl PlayerView {
                         t.menu = Some(Menu::CaptionOptions);
                         cx.notify();
                     })))
+                    .when(!tracks.is_empty(), |panel| {
+                        let tl = store::settings_snapshot().caption_translate.clone();
+                        let value = if tl.is_empty() { translate("Off").to_string() } else { crate::player::controller::translate_lang_name(&tl).to_string() };
+                        panel.child(row("cap-tl".into(), Some("languages"), translate("Auto-translate").into(), Some(value), false).on_click(cx.listener(|t, _, _, cx| {
+                            t.menu = Some(Menu::CaptionTranslate);
+                            cx.notify();
+                        })))
+                    })
                     .child(
                     row("cap-off".into(), None, translate("Off").into(), None, cur.is_none()).on_click(cx.listener(|t, _, _, cx| {
                         t.menu = None;
@@ -2960,18 +3119,49 @@ impl PlayerView {
                 );
                 for (i, c) in tracks.iter().enumerate() {
                     panel = panel.child(
-                        row(SharedString::from(format!("cap-{i}")), None, format!("{}{}", c.name, if c.auto && needs_auto_label(&c.name, &c.lang, auto_label) { auto_label } else { "" }), None, cur == Some(i))
+                        row(SharedString::from(format!("cap-{i}")), None, format!("{}{}", c.name, if c.auto && needs_auto_label(&c.name, &c.lang, auto_label) { auto_label } else { "" }), None, cur == Some(i) && store::settings_snapshot().caption_translate.is_empty())
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 t.menu = None;
+                                // picking a track shows it as it is: auto-translate goes off
+                                store::update_settings(|s| s.caption_translate.clear());
                                 t.player.update(cx, |p, cx| p.set_caption(Some(i), cx));
                             })),
                     );
+                }
+            }
+            Menu::CaptionTranslate => {
+                let cur = store::settings_snapshot().caption_translate.clone();
+                panel = panel.child(header("Auto-translate", Menu::Captions, cx));
+                // the interface language first, right under Off
+                let ui = crate::player::controller::interface_translate_lang();
+                let langs = crate::player::controller::TRANSLATE_LANGS;
+                let choices = std::iter::once(("", translate("Off").to_string()))
+                    .chain(langs.iter().filter(|(c, _)| *c == ui).map(|(c, n)| (*c, n.to_string())))
+                    .chain(langs.iter().filter(|(c, _)| *c != ui).map(|(c, n)| (*c, n.to_string())));
+                for (code, name) in choices {
+                    panel = panel.child(row(SharedString::from(format!("tl-{code}")), None, name, None, cur == code).on_click(cx.listener(move |t, _, _, cx| {
+                        t.menu = None;
+                        store::update_settings(|s| s.caption_translate = code.to_string());
+                        t.player.update(cx, |p, cx| {
+                            // translating needs a track: turn captions on if they're off
+                            let pick = p.caption.or_else(|| {
+                                let lang = store::settings_snapshot().captions_lang.clone();
+                                p.streams.as_ref().filter(|_| !code.is_empty()).and_then(|i| crate::player::controller::pick_caption(i, &lang).or_else(|| (!i.captions.is_empty()).then_some(0)))
+                            });
+                            p.set_caption(pick, cx);
+                        });
+                    })));
                 }
             }
             Menu::Audio => {
                 let cur = pl.audio_track.clone();
                 let tracks = pl.audio_tracks();
                 panel = panel.child(header("Audio track", Menu::Main, cx));
+                panel = panel.child(row("at-default".into(), None, translate("Default").into(), None, cur.is_none()).on_click(cx.listener(|t, _, _, cx| {
+                    t.menu = None;
+                    t.player.update(cx, |p, cx| p.set_audio_track(None, cx));
+                    cx.notify();
+                })));
                 for (i, t) in tracks.into_iter().enumerate() {
                     let active = cur.as_deref() == Some(t.as_str());
                     let t2 = t.clone();
@@ -2995,6 +3185,101 @@ impl PlayerView {
                             cx.notify();
                         });
                     })));
+                }
+            }
+            Menu::PicturePresets => {
+                let s = store::settings_snapshot();
+                panel = panel.child(header("Preset effects", Menu::Picture, cx));
+                for &(value, label, _) in crate::player::controller::PICTURE_PRESETS {
+                    panel = panel.child(row(SharedString::from(format!("pic-{value}")), None, translate(label).into(), None, s.picture_preset == value).on_click(cx.listener(move |t, _, _, cx| {
+                        t.menu = Some(Menu::Picture);
+                        t.player.update(cx, |p, cx| {
+                            p.set_picture_preset(value);
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })));
+                }
+            }
+            Menu::Picture => {
+                let s = store::settings_snapshot();
+                // opened from its own button on the bar, so there is no menu to go back to
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px_4()
+                        .h_10()
+                        .border_b_1()
+                        .border_color(hsla(0., 0., 1., 0.2))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(white())
+                        .child(translate("Picture").to_string()),
+                );
+                let cur = translate(crate::player::controller::picture_label(&s)).to_string();
+                // no icon column: the adjustment rows below line up with the panel's edge
+                panel = panel.child(div()
+                    .id("pic-presets")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .h_10()
+                    .w_full()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(white())
+                    .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
+                    .child(div().flex_1().child(translate("Preset effects").to_string()))
+                    .child(div().text_color(hsla(0., 0., 1., 0.7)).child(cur))
+                    .child(icon("chevron-right").size_4().text_color(white()))
+                    .on_click(cx.listener(|t, _, _, cx| {
+                    t.menu = Some(Menu::PicturePresets);
+                    cx.notify();
+                })));
+                // fine tuning: each step is 5 on mpv's -100..100 scale
+                let step_btn = |id: SharedString, plus: bool| {
+                    let bar = || div().absolute().rounded_full().bg(white());
+                    div()
+                        .id(id)
+                        .relative()
+                        .size(px(28.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(hsla(0., 0., 1., 0.15))
+                        .cursor_pointer()
+                        .child(bar().left(px(9.)).top(px(13.)).w(px(10.)).h(px(2.)))
+                        .when(plus, |d| d.child(bar().left(px(13.)).top(px(9.)).w(px(2.)).h(px(10.))))
+                };
+                let values = crate::player::controller::picture_all(&s);
+                for (i, label) in crate::player::controller::PICTURE_ADJUSTMENTS.iter().enumerate() {
+                    let value = values[i];
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .py_2()
+                            .text_size(px(14.))
+                            .text_color(white())
+                            .child(div().flex_1().child(translate(label)))
+                            .child(step_btn(SharedString::from(format!("pic-dec-{i}")), false).on_click(cx.listener(move |t, _, _, cx| {
+                                t.player.update(cx, |p, cx| { p.adjust_picture(i, -10); cx.notify() });
+                                cx.notify();
+                            })))
+                            .child(div().w(px(40.)).text_center().child(match i {
+                                1 => format!("{value}°"),
+                                2 => value.to_string(),
+                                _ if value > 0 => format!("+{value}"),
+                                _ => value.to_string(),
+                            }))
+                            .child(step_btn(SharedString::from(format!("pic-inc-{i}")), true).on_click(cx.listener(move |t, _, _, cx| {
+                                t.player.update(cx, |p, cx| { p.adjust_picture(i, 10); cx.notify() });
+                                cx.notify();
+                            }))),
+                    );
                 }
             }
             Menu::AudioOnly | Menu::Ambient | Menu::Annotations => {
@@ -3131,7 +3416,7 @@ impl PlayerView {
                         .gap_3()
                         .px_4()
                         .h_12()
-                        .child(div().flex_none().text_xs().text_color(white()).child("A"))
+                        .child(div().flex_none().w(px(14.)).flex().items_center().justify_center().text_xs().text_color(white()).child("A"))
                         .child(
                             div()
                                 .id("cap-size-slider")
@@ -3161,7 +3446,7 @@ impl PlayerView {
                                     }),
                                 ),
                         )
-                        .child(div().flex_none().text_xl().text_color(white()).child("A"))
+                        .child(div().flex_none().w(px(14.)).flex().items_center().justify_center().text_xl().text_color(white()).child("A"))
                         .child(div().flex_none().w_16().text_right().text_sm().text_color(hsla(0., 0., 1., 0.7)).child(format!("{}%", caption_size_percent(size)))),
                 )
                 .child(align_row);

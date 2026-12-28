@@ -7,6 +7,8 @@
     <string name="action_search">Поиск</string>
     <string name="action_settings">Настройки</string>
     <string name="action_back">Назад</string>
+    <string name="action_subscribe">Подписаться</string>
+    <string name="action_subscribed">Вы подписаны</string>
     <string name="home_all">Все</string>
     <string name="home_recent">Недавние загрузки</string>
     <string name="home_gaming">Игры</string>

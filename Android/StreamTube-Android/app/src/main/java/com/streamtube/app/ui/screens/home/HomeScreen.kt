@@ -25,7 +25,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Explore
-import androidx.compose.material3.CircularProgressIndicator
+import com.streamtube.app.ui.components.Spinner
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -65,8 +65,6 @@ import com.streamtube.app.ui.components.VideoCard
 import com.streamtube.app.ui.components.VideoCardSkeleton
 import com.streamtube.app.ui.components.ThickDivider
 import kotlinx.coroutines.async
-import kotlinx.coroutines.launch
-import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.SharingStarted
@@ -137,22 +135,6 @@ class HomeViewModel(private val c: AppContainer) : ViewModel() {
         search = { q -> c.youtube.search(q, SearchFilter.Videos).items },
     )
 
-    /**
-     * Rebuilds "All" when something new was watched since it was built (like YouTube's Home after
-     * watching), unless the user is reading further down the feed.
-     */
-    fun refreshIfWatchedSince() {
-        val pager = pagers[HomeTab.ForYou] ?: return
-        val st = pager.state.value
-        if (!st.loaded || st.loading || st.refreshing) return
-        val g = gridStates[HomeTab.ForYou]
-        if (g != null && g.firstVisibleItemIndex > 2) return
-        viewModelScope.launch {
-            val latest = c.db.history().recent(1).firstOrNull()?.videoId
-            if (latest != null && latest != personal.builtFrom && c.settings.current.homeFeed != "subscriptions") pager.load(refresh = true)
-        }
-    }
-
     private fun morePage(): org.schabi.newpipe.extractor.Page? =
         if (personal.hasMore) org.schabi.newpipe.extractor.Page("streamtube:home") else null
 
@@ -206,13 +188,8 @@ fun HomeScreen() {
     if (selected > tabs.lastIndex) selected = 0
     val tab = tabs[selected]
     val gridStates = vm.gridStates
-    // Back on Home (or back from the player) after watching something: follow it.
-    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    LaunchedEffect(lifecycle) {
-        lifecycle.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) { vm.refreshIfWatchedSince() }
-    }
-    val playing by c.player.state.collectAsState()
-    LaunchedEffect(playing.current?.id) { if (playing.current == null) vm.refreshIfWatchedSince() }
+    // The feed changes only when the user refreshes it (pull down or reselect the Home tab).
+    // Background refresh could replace the feed right as they were about to pick a video.
     com.streamtube.app.ui.OnTabReselect(com.streamtube.app.ui.HomeRoute) {
         val g = gridStates[tab]
         if (g == null || (g.firstVisibleItemIndex == 0 && g.firstVisibleItemScrollOffset == 0)) vm.pager(tab).load(refresh = true)
@@ -307,7 +284,7 @@ fun FeedGrid(
                 }
                 if (shelfShorts && shorts.isNotEmpty()) videoItems(regular.drop(2), progress)
                 if (state.loadingMore) item(span = { GridItemSpan(maxLineSpan) }) {
-                    Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.width(28.dp)) }
+                    Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) { Spinner(Modifier.width(28.dp)) }
                 }
                 if (state.moreError != null) item(span = { GridItemSpan(maxLineSpan) }) { ErrorState(state.moreError, onRetry = onRetryMore) }
             }

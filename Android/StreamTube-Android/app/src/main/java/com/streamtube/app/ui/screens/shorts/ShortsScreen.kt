@@ -46,7 +46,7 @@ import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.VideocamOff
-import androidx.compose.material3.CircularProgressIndicator
+import com.streamtube.app.ui.components.Spinner
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -82,11 +82,15 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import coil3.compose.AsyncImage
 import com.streamtube.app.AppContainer
+import com.streamtube.app.data.ContentFilter
 import com.streamtube.app.data.SearchFilter
 import com.streamtube.app.data.model.Comment
 import com.streamtube.app.data.model.VideoDetails
@@ -104,12 +108,15 @@ import com.streamtube.app.ui.components.OnNearEnd
 import com.streamtube.app.ui.components.StateMessage
 import com.streamtube.app.ui.components.SubscribeButton
 import com.streamtube.app.ui.screens.watch.VideoSurface
+import androidx.compose.ui.platform.LocalResources
+import com.streamtube.app.ui.theme.OverVideoTheme
 import com.streamtube.app.util.Format
 import com.streamtube.app.util.speed
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -125,6 +132,11 @@ class ShortsViewModel(private val c: AppContainer, session: ShortsSession?) : Vi
     /** YouTube's own Shorts sequence: where it continues, and the Short it follows on from. */
     private var token: String? = null
     private var seed: String? = session?.list?.getOrNull(session.start)?.id
+    /** Shorts opened from a list (a channel's page, say) stay whatever the filters say. */
+    private val chosen = session?.list.orEmpty().map { it.id }.toSet()
+    /** Last page shown: returning to Shorts resumes here instead of jumping back to the first one. */
+    var page = startIndex
+        private set
 
     init {
         if (session == null) loadInitial()
@@ -159,13 +171,30 @@ class ShortsViewModel(private val c: AppContainer, session: ShortsSession?) : Vi
         val (list, next) = c.account.webAuth()?.let { auth -> runCatching { web.shortsFeed(token, seedNow, auth) }.getOrNull() }
             ?: web.shortsFeed(token, seedNow, null)
         token = next
-        val blocked = c.settings.current.let { s -> s.blockedKeywords }
-        return list.filter { v -> blocked.none { k -> v.title.contains(k, ignoreCase = true) } }
+        val filter = filter()
+        return list.filter { filter.allowsVideo(it, allowShorts = true) }
+    }
+
+    /** Blocked channels and keywords, and Not interested. */
+    private suspend fun filter() = ContentFilter(
+        c.settings.current.copy(hideLive = false, hideUpcoming = false, hideWatched = false),
+        c.library.blocked.first().map { it.url }.toSet(), emptySet(),
+    )
+
+    /** The sequence only carries ids, so a blocked channel or word shows once the details are in. */
+    fun dropIfBlocked(v: VideoItem) {
+        if (v.id in chosen) return
+        viewModelScope.launch {
+            if (filter().allowsVideo(v, allowShorts = true)) return@launch
+            _items.update { cur -> cur.filterNot { it.id == v.id } }
+            extendFrom(page)
+        }
     }
 
     /** Keeps the feed going from YouTube's Shorts sequence (related Shorts as a fallback). */
     fun extendFrom(index: Int) {
         val list = _items.value
+        page = index
         if (extending || index < list.size - 4) return
         extending = true
         viewModelScope.launch {
@@ -189,8 +218,37 @@ class ShortsViewModel(private val c: AppContainer, session: ShortsSession?) : Vi
 
 /** Plays one Short at a time on its own player, so the main player keeps its queue. */
 private class ShortsPlayer(private val c: AppContainer) {
-    val player: ExoPlayer = ExoPlayer.Builder(c.context).build().apply { repeatMode = Player.REPEAT_MODE_ONE }
+    val player: ExoPlayer = ExoPlayer.Builder(c.context)
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+        .setHandleAudioBecomingNoisy(true)
+        .build().apply { repeatMode = Player.REPEAT_MODE_ONE }
     var currentId: String? = null
+
+    private val _error = MutableStateFlow<String?>(null)
+    /** Why the current Short stopped, once a second try has failed too. */
+    val error: StateFlow<String?> = _error.asStateFlow()
+    private var retried = false
+    private var onScreen = true
+    private var resumeOnReturn = false
+
+    /** Shorts have no background playback: they stop with the app and go on when it's back. */
+    fun leftScreen() {
+        onScreen = false
+        resumeOnReturn = player.playWhenReady
+        player.pause()
+    }
+
+    fun backOnScreen() {
+        onScreen = true
+        if (resumeOnReturn) player.play()
+        resumeOnReturn = false
+    }
+
+    private fun start(d: VideoDetails, atMs: Long) {
+        player.setMediaSource(MediaSources.build(d, audioOnly = false), atMs)
+        player.prepare()
+        if (onScreen) player.playWhenReady = true else resumeOnReturn = true
+    }
 
     /** Its own report to the account's history, so the main player's goes on when it plays again. */
     private val reporter = com.streamtube.app.data.account.WatchReporter(c.account, c.settings, c.scope)
@@ -211,25 +269,38 @@ private class ShortsPlayer(private val c: AppContainer) {
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) reporter.seeked(newPosition.positionMs / 1000.0)
             }
+
+            // Stream addresses expire, and YouTube sometimes rejects one: fetch new ones once and go on.
+            override fun onPlayerError(error: PlaybackException) {
+                val id = currentId ?: return
+                if (retried) { _error.value = "This Short couldn't be played."; return }
+                retried = true
+                val at = player.currentPosition
+                c.scope.launch {
+                    val fresh = runCatching { c.youtube.video(id, forceRefresh = true) }
+                    if (currentId != id) return@launch
+                    fresh.mapCatching { start(it, at) }.onFailure { _error.value = com.streamtube.app.ui.describe(it) }
+                }
+            }
         })
     }
 
-    suspend fun load(v: VideoItem): VideoDetails {
+    suspend fun load(v: VideoItem, fresh: Boolean = false): VideoDetails {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
             if (currentId != null && currentId != v.id) reporter.finish(position)
             currentId = v.id
+            retried = false
+            _error.value = null
             player.stop()
             player.clearMediaItems()
             player.setPlaybackSpeed(1f)
         }
-        val d = c.youtube.video(v.id)
+        val d = c.youtube.video(v.id, forceRefresh = fresh)
         if (currentId != v.id) return d
         // ExoPlayer may only be touched on the main thread, whatever thread the fetch resumed on.
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
             if (currentId != v.id) return@withContext
-            player.setMediaSource(MediaSources.build(d, audioOnly = false))
-            player.prepare()
-            player.playWhenReady = true
+            start(d, 0)
             reporter.begin(d.id, 0.0, d.durationSec.toDouble())
         }
         c.library.recordWatch(d.toVideoItem().copy(isShort = true))
@@ -240,6 +311,7 @@ private class ShortsPlayer(private val c: AppContainer) {
         ticker.cancel()
         reporter.finish(position)
         reporter.close()
+        currentId = null
         player.release()
     }
 }
@@ -273,14 +345,28 @@ fun ShortsScreen(session: ShortsSession?) {
         if (c.player.player.isPlaying) c.player.player.pause()
         onDispose { shorts.release() }
     }
+    LifecycleStartEffect(shorts) {
+        shorts.backOnScreen()
+        onStopOrDispose { shorts.leftScreen() }
+    }
+    // The screen stays on while a Short plays and may turn off once it's paused.
+    DisposableEffect(shorts, view) {
+        val l = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                view.keepScreenOn = player.playWhenReady && (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
+            }
+        }
+        shorts.player.addListener(l)
+        onDispose { shorts.player.removeListener(l); view.keepScreenOn = false }
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         when {
-            loading && items.isEmpty() -> ShortSkeleton()
+            loading && items.isEmpty() -> ShortSkeleton(showComments = !settings.hideComments)
             error != null && items.isEmpty() -> Box(Modifier.align(Alignment.Center)) { ErrorState(error!!, onRetry = { vm.loadInitial() }) }
             items.isEmpty() -> StateMessage(Icons.Outlined.VideocamOff, "No Shorts", modifier = Modifier.align(Alignment.Center))
             else -> {
-                val pager = rememberPagerState(initialPage = vm.startIndex.coerceIn(0, items.lastIndex)) { items.size }
+                val pager = rememberPagerState(initialPage = vm.page.coerceIn(0, items.lastIndex)) { items.size }
                 val scope = rememberCoroutineScope()
                 LaunchedEffect(pager) {
                     snapshotFlow { pager.settledPage }.collect { page ->
@@ -302,7 +388,9 @@ fun ShortsScreen(session: ShortsSession?) {
                     onDispose { shorts.player.removeListener(l) }
                 }
                 VerticalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = 1, key = { items[it].id }) { page ->
-                    ShortPage(items[page], active = pager.currentPage == page, shorts = shorts, onComments = { commentsFor = it }, onDescription = { descriptionFor = it })
+                    OverVideoTheme(settings) {
+                        ShortPage(items[page], active = pager.currentPage == page, shorts = shorts, onComments = { commentsFor = it }, onDescription = { descriptionFor = it }, onDetails = vm::dropIfBlocked)
+                    }
                 }
             }
         }
@@ -349,15 +437,23 @@ private fun androidx.compose.foundation.layout.BoxScope.ShortsSheet(target: Vide
 }
 
 @Composable
-private fun ShortPage(video: VideoItem, active: Boolean, shorts: ShortsPlayer, onComments: (VideoItem) -> Unit, onDescription: (VideoItem) -> Unit) {
+private fun ShortPage(video: VideoItem, active: Boolean, shorts: ShortsPlayer, onComments: (VideoItem) -> Unit, onDescription: (VideoItem) -> Unit, onDetails: (VideoItem) -> Unit) {
     val c = LocalContainer.current
     val actions = LocalActions.current
     val settings = LocalSettings.current
     var details by remember { mutableStateOf<VideoDetails?>(c.youtube.cachedDetails(video.id)) }
-    var failed by remember { mutableStateOf<String?>(null) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    val playError by shorts.error.collectAsState()
+    val failed = if (active) loadError ?: playError else null
+    val latestFailed = androidx.compose.runtime.rememberUpdatedState(failed)
+    var attempt by remember { mutableStateOf(0) }
     var playing by remember { mutableStateOf(true) }
     var holding by remember { mutableStateOf(false) }
     var tapIcon by remember { mutableStateOf<ImageVector?>(null) }
+    // Double-tap to like: a thumb bursts out where the finger was.
+    var burst by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
+    var burstKey by remember { mutableStateOf(0) }
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     var ready by remember(video.id) { mutableStateOf(false) }
     val votes by produceState<Votes?>(null, video.id, settings.rydEnabled, settings.rydShorts) {
         value = if (settings.rydEnabled && settings.rydShorts) runCatching { c.dislikes.votes(video.id) }.getOrNull() else null
@@ -367,21 +463,24 @@ private fun ShortPage(video: VideoItem, active: Boolean, shorts: ShortsPlayer, o
     val scope = rememberCoroutineScope()
     // The sequence only carries ids; neighbours fill in their title and channel before they're shown.
     LaunchedEffect(video.id) { if (details == null) runCatching { c.youtube.video(video.id) }.getOrNull()?.let { if (details == null) details = it } }
+    LaunchedEffect(details) { details?.let { onDetails(it.toVideoItem().copy(isShort = true)) } }
     fun rate(to: com.streamtube.app.data.Rating) {
         val v = details?.toVideoItem()?.copy(isShort = true) ?: video
         scope.launch { c.engagement.rate(v, to)?.let { actions.toast(it) } }
     }
+    val latestRating = androidx.compose.runtime.rememberUpdatedState(rating)
+    val latestRate = androidx.compose.runtime.rememberUpdatedState<(com.streamtube.app.data.Rating) -> Unit>(::rate)
 
-    LaunchedEffect(active) {
+    LaunchedEffect(active, attempt) {
         if (active) {
             ready = false
-            failed = null
+            loadError = null
             try {
-                details = shorts.load(video)
+                details = shorts.load(video, fresh = attempt > 0)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e // The page was scrolled away or recomposed; not a failure.
             } catch (e: Exception) {
-                failed = com.streamtube.app.ui.describe(e)
+                loadError = com.streamtube.app.ui.describe(e)
             }
             playing = true
         }
@@ -406,7 +505,15 @@ private fun ShortPage(video: VideoItem, active: Boolean, shorts: ShortsPlayer, o
                     waitForUpOrCancellation()
                 }
                 if (upOrCancel != null) {
-                    if (shorts.player.isPlaying) { shorts.player.pause(); tapIcon = Icons.Filled.Pause }
+                    val second = withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) { awaitFirstDown(requireUnconsumed = false) }
+                    if (second != null) {
+                        // Double tap: like (never unlike), and show it where the finger is.
+                        if (latestRating.value != com.streamtube.app.data.Rating.Liked) latestRate.value(com.streamtube.app.data.Rating.Liked)
+                        haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                        burst = second.position; burstKey++
+                        waitForUpOrCancellation()
+                    } else if (latestFailed.value != null) { attempt++ }
+                    else if (shorts.player.isPlaying) { shorts.player.pause(); tapIcon = Icons.Filled.Pause }
                     else { shorts.player.play(); tapIcon = Icons.Filled.PlayArrow }
                 } else if (settings.holdForSpeed &&
                     android.os.SystemClock.uptimeMillis() - startTime >= viewConfiguration.longPressTimeoutMillis - 20L &&
@@ -427,7 +534,7 @@ private fun ShortPage(video: VideoItem, active: Boolean, shorts: ShortsPlayer, o
             }
         }
     ) {
-        if (active) VideoSurface(shorts.player, Modifier.fillMaxSize())
+        if (active) VideoSurface(shorts.player, Modifier.fillMaxSize(), captionAlign = settings.captionAlign)
         AnimatedVisibility(!active || !ready, enter = androidx.compose.animation.EnterTransition.None, exit = fadeOut()) {
             AsyncImage("https://i.ytimg.com/vi/${video.id}/oar2.jpg", null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         }
@@ -441,22 +548,26 @@ private fun ShortPage(video: VideoItem, active: Boolean, shorts: ShortsPlayer, o
                 Icon(Icons.Filled.FastForward, null, tint = Color.White, modifier = Modifier.size(18.dp))
             }
         }
+        burst?.let { at -> LikeBurst(at, burstKey) { if (burst == at) burst = null } }
         AnimatedVisibility(tapIcon != null, Modifier.align(Alignment.Center), enter = scaleIn() + fadeIn(), exit = scaleOut() + fadeOut()) {
             Box(Modifier.size(72.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.4f)), contentAlignment = Alignment.Center) {
                 Icon(tapIcon ?: Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(44.dp))
             }
         }
-        if (failed != null) Text(failed!!, color = Color.White, modifier = Modifier.align(Alignment.Center).padding(32.dp))
+        if (failed != null) Text(
+            "$failed\nTap to try again", color = Color.White, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            modifier = Modifier.align(Alignment.Center).padding(32.dp).clip(RoundedCornerShape(12.dp)).background(Color.Black.copy(alpha = 0.6f)).padding(16.dp),
+        )
         Box(Modifier.fillMaxWidth().height(260.dp).align(Alignment.BottomCenter).background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f)))))
 
         // Right action rail.
-        Column(Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(ShortRailGap)) {
             val liked = rating == com.streamtube.app.data.Rating.Liked
             val disliked = rating == com.streamtube.app.data.Rating.Disliked
-            RailButton(Icons.Filled.ThumbUp, (details?.likeCount?.takeIf { it >= 0 } ?: votes?.likes)?.takeIf { it >= 0 }?.let { Format.compact(it + if (liked) 1 else 0) } ?: "Like", active = liked) {
+            RailButton(Icons.Filled.ThumbUp, (details?.likeCount?.takeIf { it >= 0 } ?: votes?.likes)?.takeIf { it >= 0 }?.let { Format.compact(LocalResources.current, it + if (liked) 1 else 0) } ?: "Like", active = liked) {
                 rate(if (liked) com.streamtube.app.data.Rating.None else com.streamtube.app.data.Rating.Liked)
             }
-            RailButton(Icons.Filled.ThumbDown, votes?.dislikes?.takeIf { it >= 0 }?.let { Format.compact(it + if (disliked) 1 else 0) } ?: "Dislike", active = disliked) {
+            RailButton(Icons.Filled.ThumbDown, votes?.dislikes?.takeIf { it >= 0 }?.let { Format.compact(LocalResources.current, it + if (disliked) 1 else 0) } ?: "Dislike", active = disliked) {
                 rate(if (disliked) com.streamtube.app.data.Rating.None else com.streamtube.app.data.Rating.Disliked)
             }
             if (!settings.hideComments) RailButton(Icons.AutoMirrored.Filled.Comment, "Comments") { onComments(video) }
@@ -496,13 +607,16 @@ private fun ShortPage(video: VideoItem, active: Boolean, shorts: ShortsPlayer, o
     }
 }
 
+private val ShortRailGap = 6.dp
+
 /** The shape of a Short while the feed loads: rail buttons, channel and title placeholders. */
 @Composable
-private fun ShortSkeleton() {
+private fun ShortSkeleton(showComments: Boolean) {
     val shimmer = Color.White.copy(alpha = 0.12f)
     Box(Modifier.fillMaxSize()) {
-        Column(Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(22.dp)) {
-            repeat(5) { Box(Modifier.size(44.dp).clip(CircleShape).background(shimmer)) }
+        // The placeholders have no labels; reserve space for them between circles.
+        Column(Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(ShortRailGap + 10.dp)) {
+            repeat(if (showComments) 5 else 4) { Box(Modifier.size(44.dp).clip(CircleShape).background(shimmer)) }
         }
         Column(Modifier.align(Alignment.BottomStart).padding(start = 14.dp, bottom = 28.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -515,7 +629,7 @@ private fun ShortSkeleton() {
             Spacer(Modifier.height(6.dp))
             Box(Modifier.width(180.dp).height(14.dp).clip(RoundedCornerShape(4.dp)).background(shimmer))
         }
-        CircularProgressIndicator(Modifier.align(Alignment.Center).size(36.dp), color = Color.White.copy(alpha = 0.8f), strokeWidth = 3.dp)
+        Spinner(Modifier.align(Alignment.Center).size(36.dp), color = Color.White.copy(alpha = 0.8f), strokeWidth = 3.dp)
     }
 }
 
@@ -613,11 +727,40 @@ private fun ShortsDescription(c: AppContainer, video: VideoItem, onDismiss: () -
     val d = details
     if (d == null) {
         com.streamtube.app.ui.screens.watch.PanelScaffold("Description", onClose = onDismiss) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { androidx.compose.material3.CircularProgressIndicator() }
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { com.streamtube.app.ui.components.Spinner() }
         }
     } else {
         com.streamtube.app.ui.screens.watch.DescriptionPanel(
             d, d.likeCount, onLink = { if (!actions.handleLink(it)) actions.openUrl(it) }, onClose = onDismiss,
         )
+    }
+}
+
+/** A thumbs-up that pops at [at], tilts, drifts up and fades: the double-tap like. */
+@Composable
+private fun LikeBurst(at: androidx.compose.ui.geometry.Offset, key: Int, onDone: () -> Unit) {
+    val t = remember(key) { androidx.compose.animation.core.Animatable(0f) }
+    LaunchedEffect(key) { t.animateTo(1f, androidx.compose.animation.core.tween(800, easing = androidx.compose.animation.core.LinearEasing)); onDone() }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val size = 96.dp
+    val half = with(density) { (size / 2).toPx() }
+    Box(
+        Modifier
+            .graphicsLayer {
+                val v = t.value
+                // pop in with an overshoot, hold, then rise and fade
+                val pop = if (v < 0.25f) androidx.compose.animation.core.FastOutSlowInEasing.transform(v / 0.25f) * 1.15f
+                    else 1.15f - 0.15f * ((v - 0.25f) / 0.15f).coerceIn(0f, 1f)
+                scaleX = pop; scaleY = pop
+                rotationZ = -18f * (1f - (v / 0.3f).coerceIn(0f, 1f)) + 6f * ((v - 0.3f) / 0.7f).coerceIn(0f, 1f)
+                translationX = at.x - half
+                translationY = at.y - half - 90f * ((v - 0.5f) / 0.5f).coerceIn(0f, 1f) * density.density
+                alpha = 1f - ((v - 0.6f) / 0.4f).coerceIn(0f, 1f)
+            }
+            .size(size),
+    ) {
+        // a soft shadow keeps the white thumb visible on a bright video
+        Icon(Icons.Filled.ThumbUp, null, tint = Color.Black.copy(alpha = 0.28f), modifier = Modifier.fillMaxSize().graphicsLayer { translationY = 3.dp.toPx(); scaleX = 1.04f; scaleY = 1.04f })
+        Icon(Icons.Filled.ThumbUp, null, tint = Color.White, modifier = Modifier.fillMaxSize())
     }
 }

@@ -1,5 +1,8 @@
 package com.streamtube.app.ui.screens.library
 
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
+import com.streamtube.app.R
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
@@ -121,10 +124,17 @@ fun LocalPlaylistScreen(id: Long) {
             if (f in order.indices && t in order.indices) order.add(t, order.removeAt(f))
         }
     }
-    LaunchedEffect(videos) { if (reorder.draggingKey == null) videos?.let { order.clear(); order.addAll(it) } }
+    LaunchedEffect(videos) { if (reorder.draggingKey == null) videos?.let {
+        // in one step: the list must never be laid out while it is half replaced
+        androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot { order.clear(); order.addAll(it) }
+    } }
     val haptics = LocalHapticFeedback.current
     val system = playlist?.system != 0
-    val name = playlist?.name ?: when (id) { AppDatabase.WATCH_LATER -> "Watch later"; AppDatabase.LIKED -> "Liked videos"; else -> "" }
+    val name = when (id) {
+        AppDatabase.WATCH_LATER -> stringResource(R.string.playlist_watch_later)
+        AppDatabase.LIKED -> stringResource(R.string.playlist_liked_videos)
+        else -> playlist?.name.orEmpty()
+    }
     val items = order.map { it.toVideo() }
 
     Column(Modifier.fillMaxSize()) {
@@ -151,7 +161,7 @@ fun LocalPlaylistScreen(id: Long) {
                     Spacer(Modifier.height(4.dp))
                     val dur = order.sumOf { it.durationSec }
                     Text(
-                        Format.meta("Private", "${order.size} videos", if (dur > 0) Format.duration(dur) else null),
+                        Format.meta(stringResource(R.string.playlist_private), Format.videos(LocalResources.current, order.size.toLong()), if (dur > 0) Format.duration(dur) else null),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(14.dp))

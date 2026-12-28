@@ -10,8 +10,11 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.mutablePreferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
@@ -21,7 +24,11 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.first
 
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "settings",
+    // An unreadable file would otherwise stop the app from ever starting again.
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 /** What SponsorBlock does with one category of segment. */
 enum class SegmentAction(val label: String) {
@@ -47,16 +54,6 @@ enum class SbCategory(val key: String, val label: String, val description: Strin
     }
 }
 
-val ACCENTS = listOf(
-    0xFFFF0033 to "Red",
-    0xFF3EA6FF to "Blue",
-    0xFF2BA640 to "Green",
-    0xFFFFA000 to "Amber",
-    0xFFAB47BC to "Purple",
-    0xFF00BFA5 to "Teal",
-    0xFFF0307E to "Pink",
-)
-
 @Immutable
 data class AppSettings(
     // Appearance
@@ -64,6 +61,8 @@ data class AppSettings(
     val amoled: Boolean = false,
     val dynamicColor: Boolean = false,
     val accent: Long = 0xFFFF0033,
+    /** The accent once one was picked: the app icon follows it. */
+    val iconAccent: Long? = null,
     val roundedThumbnails: Boolean = true,
     val startPage: String = "home",
     val gridColumns: Int = 0,
@@ -113,12 +112,15 @@ data class AppSettings(
     val captionLanguage: String = "",
     val captionScale: Float = 1f,
     val captionBackground: Boolean = true,
+    val captionAlign: String = "center",
     val seekbarThumbnails: Boolean = true,
+    val progressWhenHidden: Boolean = true,
     val seekbarChapters: Boolean = true,
+    val hidePlayerActions: Boolean = false,
     val rotateToFullscreen: Boolean = true,
     val controlsTimeoutSec: Int = 3,
     val showTitleInPlayer: Boolean = true,
-    val miniPlayerStyle: String = "classic",
+    val miniPlayerStyle: String = "youtube",
     // Swipe controls
     val swipeBrightness: Boolean = true,
     val swipeVolume: Boolean = true,
@@ -213,8 +215,11 @@ object K {
     val captionLanguage = stringPreferencesKey("caption_language")
     val captionScale = floatPreferencesKey("caption_scale")
     val captionBackground = booleanPreferencesKey("caption_background")
+    val captionAlign = stringPreferencesKey("caption_align")
     val seekbarThumbnails = booleanPreferencesKey("seekbar_thumbnails")
+    val progressWhenHidden = booleanPreferencesKey("progress_when_hidden")
     val seekbarChapters = booleanPreferencesKey("seekbar_chapters")
+    val hidePlayerActions = booleanPreferencesKey("hide_player_actions")
     val rotateToFullscreen = booleanPreferencesKey("rotate_fullscreen")
     val controlsTimeoutSec = intPreferencesKey("controls_timeout")
     val showTitleInPlayer = booleanPreferencesKey("show_title_player")
@@ -272,6 +277,7 @@ fun Preferences.toSettings(): AppSettings {
         amoled = this[K.amoled] ?: d.amoled,
         dynamicColor = this[K.dynamicColor] ?: d.dynamicColor,
         accent = this[K.accent] ?: d.accent,
+        iconAccent = this[K.accent],
         roundedThumbnails = this[K.roundedThumbnails] ?: d.roundedThumbnails,
         startPage = this[K.startPage] ?: d.startPage,
         gridColumns = this[K.gridColumns] ?: d.gridColumns,
@@ -317,8 +323,11 @@ fun Preferences.toSettings(): AppSettings {
         captionLanguage = this[K.captionLanguage] ?: d.captionLanguage,
         captionScale = this[K.captionScale] ?: d.captionScale,
         captionBackground = this[K.captionBackground] ?: d.captionBackground,
+        captionAlign = this[K.captionAlign] ?: d.captionAlign,
         seekbarThumbnails = this[K.seekbarThumbnails] ?: d.seekbarThumbnails,
+        progressWhenHidden = this[K.progressWhenHidden] ?: d.progressWhenHidden,
         seekbarChapters = this[K.seekbarChapters] ?: d.seekbarChapters,
+        hidePlayerActions = this[K.hidePlayerActions] ?: d.hidePlayerActions,
         rotateToFullscreen = this[K.rotateToFullscreen] ?: d.rotateToFullscreen,
         controlsTimeoutSec = this[K.controlsTimeoutSec] ?: d.controlsTimeoutSec,
         showTitleInPlayer = this[K.showTitleInPlayer] ?: d.showTitleInPlayer,
@@ -361,10 +370,10 @@ class SettingsRepository(private val context: Context, scope: CoroutineScope) {
     private val store get() = context.dataStore
 
     /** Read once at start so the first frame already has the right theme. */
-    private val initial: AppSettings = runBlocking { store.data.first().toSettings() }
+    private val initial: AppSettings = runBlocking { store.data.first().readable() }
 
     val settings: StateFlow<AppSettings> =
-        store.data.map { it.toSettings() }.stateIn(scope, SharingStarted.Eagerly, initial)
+        store.data.map { it.readable() }.stateIn(scope, SharingStarted.Eagerly, initial)
 
     val current: AppSettings get() = settings.value
 
@@ -381,9 +390,33 @@ class SettingsRepository(private val context: Context, scope: CoroutineScope) {
         set(K.sbActions, encodeSbActions(m))
     }
 
-    suspend fun channelSpeed(channelUrl: String): Float? = store.data.first()[K.speedFor(channelUrl)]
+    suspend fun channelSpeed(channelUrl: String): Float? = runCatching { store.data.first()[K.speedFor(channelUrl)] }.getOrNull()
 
     suspend fun setChannelSpeed(channelUrl: String, speed: Float) = set(K.speedFor(channelUrl), speed)
+
+    /** The settings, leaving out stored values of the wrong type (an earlier version could restore them). */
+    private fun Preferences.readable(): AppSettings = runCatching { toSettings() }.getOrElse {
+        toMutablePreferences().apply { asMap().filterNot { (k, v) -> usable(k.name, v) }.keys.forEach { remove(it) } }.toSettings()
+    }
+
+    /** Whether a value from a backup has the type and range its setting is read with: a wrong one crashes every start. */
+    private fun usable(name: String, v: Any?): Boolean {
+        val speed = name.startsWith(K.speedFor("").name) || name == K.defaultSpeed.name || name == K.holdSpeed.name
+        if (speed) return v is Float && v in 0.1f..8f
+        if (v is Float && !v.isFinite()) return false
+        if (name == K.gridColumns.name && v !in 0..12) return false
+        val one = mutablePreferencesOf()
+        when (v) {
+            is Boolean -> one[booleanPreferencesKey(name)] = v
+            is Int -> one[intPreferencesKey(name)] = v
+            is Long -> one[longPreferencesKey(name)] = v
+            is Float -> one[floatPreferencesKey(name)] = v
+            is String -> one[stringPreferencesKey(name)] = v
+            is Set<*> -> one[stringSetPreferencesKey(name)] = v.filterIsInstance<String>().toSet()
+            else -> return false
+        }
+        return runCatching { one.toSettings() }.isSuccess
+    }
 
     suspend fun resetAll() {
         store.edit { it.clear() }
@@ -395,6 +428,7 @@ class SettingsRepository(private val context: Context, scope: CoroutineScope) {
     suspend fun restore(values: Map<String, Any?>) {
         store.edit { prefs ->
             for ((name, v) in values) {
+                if (!usable(name, v)) continue
                 when (v) {
                     is Boolean -> prefs[booleanPreferencesKey(name)] = v
                     is Int -> prefs[intPreferencesKey(name)] = v

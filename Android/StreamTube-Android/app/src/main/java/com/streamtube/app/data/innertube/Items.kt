@@ -131,6 +131,7 @@ internal object Items {
         }
         if (channelId == null) channelId = J.findAll(t, "browseEndpoint").mapNotNull { J.str(it["browseId"]) }.firstOrNull { it.startsWith("UC") }
         val published = parts.firstOrNull { it.lowercase().let { l -> "ago" in l || "streamed" in l } }
+            ?: parts.firstOrNull { J.parseRelativeTime(it) != null }
         val views = parts.firstOrNull { it.lowercase().let { l -> "view" in l || "watching" in l } }
             ?: parts.drop(1).firstOrNull { it != published && it.firstOrNull()?.isDigit() == true }
         val channel = parts.firstOrNull { it != views && it != published }.orEmpty()
@@ -166,7 +167,8 @@ internal object Items {
             when {
                 browse != null && browse.startsWith("UC") -> { channelName = tx; channelId = browse }
                 "view" in low || "watching" in low || "waiting" in low -> views = tx
-                "ago" in low || "streamed" in low || "premiere" in low || "scheduled" in low -> published = tx
+                "ago" in low || "streamed" in low || "premiere" in low || "scheduled" in low ||
+                    J.parseRelativeTime(tx) != null -> published = tx
                 else -> others += tx
             }
         }

@@ -62,6 +62,7 @@ sealed class PrefItem(val title: String, val search: String) {
         val summaryOff: String = summaryOn,
         val checked: Boolean,
         val enabled: Boolean = true,
+        val icon: ImageVector? = null,
         val onChange: (Boolean) -> Unit,
     ) : PrefItem(title, "$title $summaryOn $summaryOff")
 
@@ -76,7 +77,7 @@ sealed class PrefItem(val title: String, val search: String) {
         val optionDescriptions: List<String>? = null,
         val icon: ImageVector? = null,
         val onSelect: (Int) -> Unit,
-    ) : PrefItem(title, "$title ${summary.orEmpty()} ${options.joinToString(" ")}")
+    ) : PrefItem(title, "$title ${summary.orEmpty()} ${description.orEmpty()} ${options.joinToString(" ")} ${optionDescriptions.orEmpty().joinToString(" ")}")
 
     class Input(
         title: String,
@@ -160,7 +161,7 @@ private fun ToggleRow(p: PrefItem.Toggle) {
     BaseRow(
         p.title, if (p.checked) p.summaryOn else p.summaryOff, p.enabled,
         onClick = { p.onChange(!p.checked) }, role = Role.Switch,
-        leading = { PrefIcon(settingIcon(p.title)) },
+        leading = { PrefIcon(p.icon ?: settingIcon(p.title)) },
     ) {
         Switch(p.checked, onCheckedChange = null, enabled = p.enabled)
     }
@@ -279,12 +280,12 @@ private fun ActionRow(p: PrefItem.Action) {
 
 /** Accent color swatches, shown as a row of circles with a check on the selected one. */
 @Composable
-internal fun AccentPicker(colors: List<Pair<Long, String>>, selected: Long, enabled: Boolean, onPick: (Long) -> Unit) {
+internal fun AccentPicker(title: String, summary: String, colors: List<Pair<Long, String>>, selected: Long, enabled: Boolean, onPick: (Long) -> Unit) {
     val alpha by animateFloatAsState(if (enabled) 1f else 0.38f, label = "accentAlpha")
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp).alpha(alpha)) {
-        Text("Accent color", style = MaterialTheme.typography.bodyLarge)
+        Text(title, style = MaterialTheme.typography.bodyLarge)
         Text(
-            if (enabled) colors.firstOrNull { it.first == selected }?.second ?: "Custom" else "Using your wallpaper colors",
+            summary,
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.size(12.dp))

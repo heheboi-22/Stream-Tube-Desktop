@@ -330,7 +330,7 @@ pub fn spinner(cx: &App) -> impl IntoElement {
                 .text_color(p.text2)
                 .with_animation(
                     "spin",
-                    Animation::new(std::time::Duration::from_millis(900)).repeat(),
+                    Animation::new(std::time::Duration::from_millis(900)).repeat().with_max_fps(20.0),
                     |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
                 ),
         )
@@ -431,13 +431,44 @@ pub(crate) fn thumbnail_corner_scale() -> f32 {
     crate::store::settings_snapshot().thumb_radius / 12.0
 }
 
+/// Marks a comment the creator hearted the way youtube.com does: their picture with a
+/// small heart on it. Just the heart when there is no picture to show.
+pub fn creator_heart(creator: Option<(Option<String>, String)>, cx: &App) -> AnyElement {
+    let red = rgb(0xff0033);
+    let picture = creator.filter(|(url, _)| url.as_ref().is_some_and(|u| !u.is_empty()) && !crate::store::settings_snapshot().hide_channel_avatars);
+    let Some((url, name)) = picture else {
+        return icon("heart-fill").size_4().text_color(red).into_any_element();
+    };
+    let p = pal(cx);
+    div()
+        .relative()
+        .flex_none()
+        .size(px(20.))
+        .mr_1()
+        .child(avatar(url.as_deref(), px(20.), &name, cx))
+        .child(
+            div()
+                .absolute()
+                .right(px(-5.))
+                .bottom(px(-3.))
+                .size(px(14.))
+                .rounded_full()
+                .bg(p.bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("heart-fill").size(px(11.)).text_color(red)),
+        )
+        .into_any_element()
+}
+
 pub fn avatar(url: Option<&str>, size: Pixels, name: &str, cx: &App) -> AnyElement {
     let p = pal(cx);
     if crate::store::settings_snapshot().hide_channel_avatars {
         return div().size(size).flex_none().into_any_element();
     }
     match url {
-        Some(u) if !u.is_empty() => img(SharedString::from(crate::api::json::limit_avatar(u)))
+        Some(u) if !u.is_empty() => img(SharedString::from(crate::api::json::limit_avatar(u))).lazy()
             .size(size)
             .flex_none()
             .rounded_full()

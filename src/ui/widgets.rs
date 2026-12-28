@@ -718,7 +718,12 @@ fn render_rich_text(
     };
     let view = gpui_kit::base::TextView::markdown(id, md)
         .selectable(true)
-        .on_link_click(|url, _, window, cx| open_link(url, window, cx));
+        .on_link_click(|url, ev, window, cx| {
+            if matches!(ev, ClickEvent::Mouse(m) if m.down.button != MouseButton::Left) {
+                return;
+            }
+            open_link(url, window, cx);
+        });
     let copy_text = text;
     div()
         .w_full()

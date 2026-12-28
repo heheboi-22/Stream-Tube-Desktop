@@ -275,6 +275,17 @@ class AppUpdater(
         private const val REPO = "Avaneesh-Inamdar/Stream-Tube-Desktop"
         private val ALLOWED_REPOS = listOf(REPO, "StreamTubeProject/Stream-Tube-Desktop")
 
+        /** Release notes as plain text: GitHub's Markdown without its marks, title and download line. */
+        internal fun plainNotes(markdown: String): String = markdown.lines()
+            .map { it.trim() }
+            .filterNot { it.startsWith("## ") || it.startsWith("Download **") || it.startsWith("|") }
+            .joinToString("\n") { line ->
+                line.replace(Regex("^#+ "), "").replace(Regex("^[-*] "), "• ")
+                    .replace("**", "").replace("`", "")
+                    .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
+            }
+            .replace(Regex("\n{2,}"), "\n").trim()
+
         internal fun extractApkVersion(fileName: String): String? {
             val stem = fileName.removeSuffix(".apk").removeSuffix(".APK")
             val m = Regex("""(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)""").find(stem)

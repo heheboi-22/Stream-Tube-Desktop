@@ -1,5 +1,9 @@
 package com.streamtube.app.ui.screens.library
 
+import com.streamtube.app.util.Format
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
+import com.streamtube.app.R
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -61,6 +65,7 @@ import com.streamtube.app.ui.components.NameDialog
 import com.streamtube.app.ui.components.PlaylistThumb
 import com.streamtube.app.ui.components.SectionHeader
 import com.streamtube.app.ui.components.VideoThumbnail
+import com.streamtube.app.ui.components.rememberBranding
 import com.streamtube.app.ui.theme.StreamTubeTheme
 import kotlinx.coroutines.launch
 
@@ -71,6 +76,7 @@ fun LibraryScreen() {
     val c = LocalContainer.current
     val actions = LocalActions.current
     val settings = LocalSettings.current
+    val resources = LocalResources.current
     val history by c.library.history.collectAsState(null)
     val playlists by c.library.playlists.collectAsState(emptyList())
     val saved by c.library.savedPlaylists.collectAsState(emptyList())
@@ -109,31 +115,32 @@ fun LibraryScreen() {
         LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = 24.dp)) {
             item(key = "account") { AccountHeader(account) { actions.openAccount() } }
             item(key = "history") {
-                SectionHeader("History", action = "View all", onAction = { actions.openHistory() })
+                SectionHeader(stringResource(R.string.library_history), action = stringResource(R.string.library_view_all), onAction = { actions.openHistory() })
                 val list = history.orEmpty().take(20)
                 when {
                     history == null -> Spacer(Modifier.height(120.dp))
                     list.isEmpty() -> Text(
-                        if (settings.saveWatchHistory) "Videos you watch will show up here." else "Watch history is paused.",
+                        if (settings.saveWatchHistory) stringResource(R.string.library_history_empty) else stringResource(R.string.library_history_paused),
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                     )
                     else -> LazyRow(state = historyRow, contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(list, key = { it.videoId }) { h ->
                             val v = h.toVideo()
+                            val branding = rememberBranding(v)
                             Column(
                                 Modifier.width(160.dp).clip(RoundedCornerShape(8.dp))
                                     .combinedClickable(onClick = { actions.playVideo(v) }, onLongClick = { actions.showVideoMenu(v, fromHistory = true) })
                                     .animateItem(),
                             ) {
-                                VideoThumbnail(v, Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp), progress = progress[v.id] ?: 0f)
+                                VideoThumbnail(v, Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp), thumbnailOverride = branding.thumbnail, progress = progress[v.id] ?: 0f)
                                 Row {
                                     Column(Modifier.weight(1f).padding(top = 6.dp)) {
-                                        Text(v.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text(branding.title ?: v.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         Text(v.channelName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                     Icon(
-                                        Icons.Filled.MoreVert, "More actions",
+                                        Icons.Filled.MoreVert, stringResource(R.string.library_more_actions),
                                         Modifier.padding(top = 4.dp).size(28.dp).clip(CircleShape).clickable { actions.showVideoMenu(v, fromHistory = true) }.padding(4.dp),
                                     )
                                 }
@@ -144,7 +151,7 @@ fun LibraryScreen() {
                 Spacer(Modifier.height(8.dp))
             }
             item(key = "playlists-header") {
-                SectionHeader("Playlists", action = "New", onAction = { creating = true })
+                SectionHeader(stringResource(R.string.library_playlists), action = stringResource(R.string.library_new), onAction = { creating = true })
             }
             item(key = "playlists") {
                 LazyRow(state = playlistRow, contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -156,22 +163,22 @@ fun LibraryScreen() {
             }
             item(key = "links") {
                 Column {
-                    LibraryLink(Icons.Outlined.History, "History", null) { actions.openHistory() }
-                    LibraryLink(Icons.Outlined.WatchLater, "Watch later", playlists.firstOrNull { it.id == AppDatabase.WATCH_LATER }?.count?.let { "$it videos" }) { actions.openLocalPlaylist(AppDatabase.WATCH_LATER) }
-                    LibraryLink(Icons.Outlined.ThumbUp, "Liked videos", playlists.firstOrNull { it.id == AppDatabase.LIKED }?.count?.let { "$it videos" }) { actions.openLocalPlaylist(AppDatabase.LIKED) }
-                    LibraryLink(Icons.Outlined.Download, "Downloads", downloads.size.takeIf { it > 0 }?.let { "$it ${if (it == 1) "file" else "files"}" }) { actions.openDownloads() }
-                    LibraryLink(Icons.Outlined.Subscriptions, "Subscriptions", subs.size.takeIf { it > 0 }?.let { "$it channels" }) { actions.openSubscriptionsManager() }
-                    LibraryLink(Icons.Outlined.Settings, "Settings", null) { actions.openSettings() }
+                    LibraryLink(Icons.Outlined.History, stringResource(R.string.library_history), null) { actions.openHistory() }
+                    LibraryLink(Icons.Outlined.WatchLater, stringResource(R.string.playlist_watch_later), playlists.firstOrNull { it.id == AppDatabase.WATCH_LATER }?.count?.let { Format.videos(resources, it.toLong()) }) { actions.openLocalPlaylist(AppDatabase.WATCH_LATER) }
+                    LibraryLink(Icons.Outlined.ThumbUp, stringResource(R.string.playlist_liked_videos), playlists.firstOrNull { it.id == AppDatabase.LIKED }?.count?.let { Format.videos(resources, it.toLong()) }) { actions.openLocalPlaylist(AppDatabase.LIKED) }
+                    LibraryLink(Icons.Outlined.Download, stringResource(R.string.library_downloads), downloads.size.takeIf { it > 0 }?.let { resources.getQuantityString(R.plurals.library_files, it, it) }) { actions.openDownloads() }
+                    LibraryLink(Icons.Outlined.Subscriptions, stringResource(R.string.library_subscriptions), subs.size.takeIf { it > 0 }?.let { resources.getQuantityString(R.plurals.library_channels, it, it) }) { actions.openSubscriptionsManager() }
+                    LibraryLink(Icons.Outlined.Settings, stringResource(R.string.action_settings), null) { actions.openSettings() }
                 }
             }
         }
       }
     }
-    if (creating) NameDialog("New playlist", "", "Create", onDismiss = { creating = false }) { name ->
+    if (creating) NameDialog(stringResource(R.string.library_new_playlist), "", stringResource(R.string.library_create), onDismiss = { creating = false }) { name ->
         creating = false
         scope.launch {
             val id = c.library.createPlaylist(name)
-            actions.toast("Created \"$name\"", "Open") { actions.openLocalPlaylist(id) }
+            actions.toast(resources.getString(R.string.library_playlist_created, name), resources.getString(R.string.library_open)) { actions.openLocalPlaylist(id) }
         }
     }
 }
@@ -192,9 +199,9 @@ private fun AccountHeader(account: com.streamtube.app.data.account.AccountInfo?,
         }
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
-            Text(account?.name ?: "You're not signed in", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(account?.name ?: stringResource(R.string.library_not_signed_in), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                account?.let { listOfNotNull(it.handle, "Manage account").joinToString(" · ") } ?: "Sign in to like, subscribe and comment ›",
+                account?.let { listOfNotNull(it.handle, stringResource(R.string.library_manage_account)).joinToString(" · ") } ?: stringResource(R.string.library_sign_in_prompt),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
@@ -206,8 +213,14 @@ private fun LocalPlaylistTile(p: PlaylistSummary, onClick: () -> Unit) {
     Column(Modifier.width(160.dp).clip(RoundedCornerShape(8.dp)).clickable(onClick = onClick)) {
         PlaylistThumb(p.thumbnail, p.count.toLong(), Modifier.fillMaxWidth())
         Spacer(Modifier.height(6.dp))
-        Text(p.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(if (p.system != 0) "Private • Auto" else "Private", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        // System playlists cannot be renamed, so their English seed names are safe to localize by id.
+        val name = when (p.id) {
+            AppDatabase.WATCH_LATER -> stringResource(R.string.playlist_watch_later)
+            AppDatabase.LIKED -> stringResource(R.string.playlist_liked_videos)
+            else -> p.name
+        }
+        Text(name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(if (p.system != 0) stringResource(R.string.playlist_private_auto) else stringResource(R.string.playlist_private), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -229,7 +242,7 @@ private fun NewPlaylistTile(onClick: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) { Icon(Icons.Outlined.Add, null, Modifier.size(32.dp)) }
         Spacer(Modifier.height(6.dp))
-        Text("New playlist", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        Text(stringResource(R.string.library_new_playlist), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
     }
 }
 

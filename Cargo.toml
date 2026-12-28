@@ -1,6 +1,6 @@
 [package]
 name = "streamtube"
-version = "1.0.7"
+version = "1.2.5"
 edition = "2024"
 description = "A YouTube desktop client in Rust + GPUI with SponsorBlock, DeArrow, RYD, local subscriptions & more"
 license = "MIT"
@@ -34,12 +34,14 @@ sha1 = "0.11"
 rquickjs = "0.14"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# already in the tree through GPUI; used to hide the pointer with the player controls
+# already in the tree through GPUI; used for cursor hiding and Dock progress
 objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBox", "NSCell", "NSColor", "NSControl", "NSDockTile", "NSImage", "NSImageView", "NSResponder", "NSView", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # already in the tree through GPUI's Windows backend
-windows = { version = "0.62", features = ["Foundation", "Media", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Streams", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # already in the tree through GPUI (ashpd); MPRIS for the desktop's media widget, see src/mpris.rs

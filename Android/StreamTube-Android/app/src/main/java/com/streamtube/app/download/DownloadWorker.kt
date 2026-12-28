@@ -18,7 +18,7 @@ import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
-import com.streamtube.app.MainActivity
+import com.streamtube.app.StreamTubeActivity
 import com.streamtube.app.R
 import com.streamtube.app.StreamTubeApp
 import com.streamtube.app.data.db.DownloadEntity
@@ -85,7 +85,13 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 muxed != null -> "${muxed.height}p"
                 else -> "${minOf(video!!.width, video.height)}p"
             }
-            dao.update(dao.get(id)!!.copy(status = DownloadEntity.DONE, progress = 1f, totalBytes = merged.length(),
+            val row = dao.get(id)
+            if (row == null) { // removed from the list while it was being saved
+                path?.let { File(it).delete() }
+                uri?.let { applicationContext.contentResolver.delete(android.net.Uri.parse(it), null, null) }
+                return Result.success()
+            }
+            dao.update(row.copy(status = DownloadEntity.DONE, progress = 1f, totalBytes = merged.length(),
                 filePath = path, contentUri = uri, mimeType = mime, qualityLabel = label, error = null))
             notifyDone(entity, true, null)
             Result.success()
@@ -135,7 +141,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 val req = Request.Builder().url(s.url).header("Range", "bytes=$pos-$end").header("User-Agent", Http.BROWSER_UA).build()
                 var got = 0L
                 Http.mediaClient.newCall(req).execute().use { r ->
-                    if (r.code == 416) return@withContext
+                    if (r.code == 416 && length <= 0 && pos > 0) return@withContext
                     if (!r.isSuccessful) throw IOException("Server answered HTTP ${r.code}")
                     r.body.byteStream().use { input ->
                         while (true) {
@@ -148,7 +154,8 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         }
                     }
                 }
-                if (got == 0L || (length <= 0 && got < chunk)) break
+                if (got == 0L && (length > 0 || pos == 0L)) throw IOException("The download stopped before it was complete")
+                if (length <= 0 && got < chunk) break
             }
         }
     }
@@ -195,7 +202,13 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         if (container.settings.current.dlPublicFolder && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val uri = DownloadRepository.publicOutput(ctx, name, mime)
             if (uri != null) {
-                ctx.contentResolver.openOutputStream(uri)?.use { os -> file.inputStream().use { it.copyTo(os) } }
+                try {
+                    val os = ctx.contentResolver.openOutputStream(uri) ?: throw IOException("Couldn't write to the Downloads folder")
+                    os.use { file.inputStream().use { input -> input.copyTo(it) } }
+                } catch (e: Exception) {
+                    ctx.contentResolver.delete(uri, null, null)
+                    throw e
+                }
                 ctx.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
                 return null to uri.toString()
             }
@@ -214,7 +227,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
     private fun openApp(): PendingIntent = PendingIntent.getActivity(
         applicationContext, 1,
-        Intent(applicationContext, MainActivity::class.java).putExtra(MainActivity.EXTRA_OPEN_DOWNLOADS, true),
+        Intent(applicationContext, StreamTubeActivity::class.java).putExtra(StreamTubeActivity.EXTRA_OPEN_DOWNLOADS, true),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
